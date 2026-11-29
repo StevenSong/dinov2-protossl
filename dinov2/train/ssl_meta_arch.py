@@ -53,7 +53,9 @@ class SSLMetaArch(nn.Module):
         if cfg.student.pretrained_weights:
             # teacher is initialized from the student in prepare_for_distributed_training
             logger.info(f"OPTIONS -- pretrained weights: loading from {cfg.student.pretrained_weights}")
-            load_backbone_weights(student_backbone, cfg.student.pretrained_weights)
+            load_backbone_weights(
+                student_backbone, cfg.student.pretrained_weights, cfg.student.pretrained_weights_sha256
+            )
 
         self.embed_dim = embed_dim
         self.do_proto = cfg.proto.enabled

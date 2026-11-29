@@ -87,6 +87,7 @@ student:
   layerscale: 1.0e-05
   drop_path_uniform: true
   pretrained_weights: ''
+  pretrained_weights_sha256: ''  # required with pretrained_weights
   ffn_layer: "mlp"
   block_chunks: 0
   qkv_bias: true

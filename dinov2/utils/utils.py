@@ -3,6 +3,7 @@
 # This source code is licensed under the Apache License, Version 2.0
 # found in the LICENSE file in the root directory of this source tree.
 
+import hashlib
 import logging
 import os
 import random
@@ -43,12 +44,24 @@ def _flat_block_key(key):
     return re.sub(r"^blocks\.\d+\.(\d+)\.", r"blocks.\1.", key)
 
 
-def load_backbone_weights(model, path):
+def file_sha256(path, chunk_size=1 << 24):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(chunk_size):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_backbone_weights(model, path, sha256):
     """
     Strictly load a backbone-only state dict (e.g. the released dinov2_vitb14_pretrain.pth) into a
     DinoVisionTransformer. Block keys are remapped between flat and chunked layouts, so the checkpoint and
     the model may use different block_chunks. Any missing/unexpected key or shape mismatch raises.
+    The file must have the given sha256 (weights are pre-pulled per node, so check the copy actually read).
     """
+    actual = file_sha256(path)
+    if actual != sha256:
+        raise ValueError(f"sha256 of {path} is {actual}, expected {sha256}")
     state_dict = torch.load(path, map_location="cpu", weights_only=True)
     flat_to_model = {_flat_block_key(k): k for k in model.state_dict()}
     state_dict = {flat_to_model.get(_flat_block_key(k), k): v for k, v in state_dict.items()}
