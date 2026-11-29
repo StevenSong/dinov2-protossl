@@ -10,3 +10,8 @@ dist/
 
 .vscode/
 .devcontainer/
+
+# uv env of the dev checkout
+.venv/
+# scratch scripts a job on nvl01 can run from the workspace
+temp/

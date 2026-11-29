@@ -1,3 +1,71 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dinov2"
+dynamic = ["version"]
+description = "DINOv2 fork for ProtoSSL pretraining on chest X-rays"
+requires-python = "==3.11.*"
+# exact versions are in uv.lock. torch/xformers are pinned to the CUDA 12.8 builds the ProtoSSL code was developed on
+dependencies = [
+    "torch==2.7.0",
+    "torchvision==0.22.0",
+    "xformers==0.0.30",
+    # dinov2
+    "omegaconf",
+    "fvcore",
+    "iopath",
+    "submitit",
+    "torchmetrics==0.10.3",
+    "setuptools<81",  # torchmetrics 0.10.3 imports pkg_resources
+    # cxr datasets
+    "protossl-rad[dicom]",
+    "numpy",
+    "pandas",
+    "pillow",
+    "pyarrow",
+    "tqdm",
+    # weight export / interop
+    "safetensors",
+    "timm",
+    "transformers",
+]
+
+[dependency-groups]
+test = ["pytest"]  # jobs install it too
+dev = [{include-group = "test"}]
+
+[tool.uv]
+required-version = "==0.13.10"  # keep in step with envs/install-uv.sh
+python-preference = "only-managed"  # same uv-built CPython on every node, never conda/system
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64' and implementation_name == 'cpython'",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+xformers = { index = "pytorch-cu128" }
+protossl-rad = { path = "protossl-rad", editable = true }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true  # only the packages pinned to it above come from here
+
+[tool.setuptools.dynamic]
+version = { attr = "dinov2.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["dinov2*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "protossl-rad/tests"]
+
 [tool.black]
 line-length = 120
 
