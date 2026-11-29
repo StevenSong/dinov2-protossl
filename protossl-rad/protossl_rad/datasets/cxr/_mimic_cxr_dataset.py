@@ -25,9 +25,10 @@ class MimicCXRDataset(BaseCXRDataset):
         build_cache: bool = False,
     ):
         _path = Path(dataset_path)
-        df = pd.read_csv(_path / "mimic-cxr-2.0.0-split.csv", dtype=str)
+        # the author-released gzipped tables at the dataset root
+        df = pd.read_csv(_path / "mimic-cxr-2.0.0-split.csv.gz", dtype=str)
         meta = pd.read_csv(
-            _path / "mimic-cxr-2.0.0-metadata.csv",
+            _path / "mimic-cxr-2.0.0-metadata.csv.gz",
             usecols=["dicom_id", "ViewPosition", "Rows", "Columns"],
             dtype=str,
         )

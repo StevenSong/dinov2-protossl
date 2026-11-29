@@ -7,11 +7,11 @@ proto:
 dino:
   koleo_loss_weight: 0  # replaced by the prototype KoLeo (proto.koleo_loss_weight)
 train:
-  # RAD-DINO: 40 per GPU on 16 GPUs. 80 x 8 GPUs (2 nodes) keeps their global batch of 640, and so their lr through
-  # optim.scaling_rule. change OFFICIAL_EPOCH_LENGTH with the global batch
+  # RAD-DINO: 40 per GPU on 16 GPUs. 80 x 8 GPUs (4 nodes x 1 rail pair) keeps their global batch of 640, and so
+  # their lr through optim.scaling_rule. change OFFICIAL_EPOCH_LENGTH with the global batch
   batch_size_per_gpu: 80
   dataset_path: REQUIRED_ON_COMMAND_LINE  # (OmegaConf ??? would silently keep the default when merged)
-  OFFICIAL_EPOCH_LENGTH: 782  # ceil(500,428 frontal >= 518px training images / 640). RAD-DINO's 0 (auto) is fork-only
+  OFFICIAL_EPOCH_LENGTH: 784  # ceil(501,688 frontal >= 518px training images / 640). RAD-DINO's 0 (auto) is fork-only
   num_workers: 24
   cxr_augmentation: true
 student:
@@ -38,4 +38,4 @@ crops:
   - 0.50
 evaluation:
   # here this only saves a teacher checkpoint (RAD-DINO's 300 ran their linear probe), so every 5 epochs
-  eval_period_iterations: 3910
+  eval_period_iterations: 3920

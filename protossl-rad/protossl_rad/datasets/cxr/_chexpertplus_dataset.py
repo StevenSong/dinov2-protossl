@@ -7,35 +7,43 @@ from ...defines import SPLIT_T, VIEW_T
 from .._utils import load_cached_metadata, read_image_sizes
 from ._base_cxr_dataset import BaseCXRDataset
 
-SPLIT_MAPPING = {"train": "train", "validate": "val", "test": "test"}
-# patients from the original CheXpert validation set (the CheXpert+ test split) live under PNG/valid
-FIRST_VALID_PATIENT = 64541
+# the authors release train and valid; valid (the original CheXpert validation patients) is the CheXpert+ test set,
+# and there is no val split
+SPLIT_MAPPING = {"train": "train", "valid": "test"}
+# listed in the author table but absent from the PNG release
+MISSING_IMAGES = {"train/patient32368/study1/view1_frontal.jpg"}
 
 
 def get_chexpertplus_metadata(dataset_path: str) -> pd.DataFrame:
-    # one row per image, cached since the image sizes are read from the PNG headers
+    # one row per image from the author-released table, cached since the image sizes are read from the PNG headers
     _path = Path(dataset_path)
-    source_files = [str(_path / "split.csv"), str(_path / "metadata.csv")]
+    source_files = [str(_path / "df_chexpert_plus_240401.csv")]
 
     def build_fn() -> pd.DataFrame:
-        df = pd.read_csv(_path / "split.csv", dtype=str)
-        meta = pd.read_csv(_path / "metadata.csv", dtype=str)
-        df = df.merge(
-            meta,
-            on=["subject_id", "study_id", "dicom_id"],
-            how="left",
-            validate="one_to_one",
+        df = pd.read_csv(
+            source_files[0],
+            usecols=["path_to_image", "deid_patient_id", "frontal_lateral", "ap_pa", "split"],
+            dtype=str,
         )
-        df = df.rename(columns={"dicom_id": "image_id", "subject_id": "patient_id"})
-        df["split"] = df["split"].map(SPLIT_MAPPING)
-        # ViewPosition is AP / PA / Lateral / LL / RL, fall back to frontal_lateral if it's ever missing
-        df["view_raw"] = df["ViewPosition"].fillna(df["frontal_lateral"])
-        # patient00001_study1_view1_frontal -> PNG/train/patient00001/study1/view1_frontal.png
-        parts = df["image_id"].str.split("_", n=2, expand=True)
-        folder = (df["patient_id"].str[len("patient") :].astype(int) >= FIRST_VALID_PATIENT).map(
-            {True: "valid", False: "train"}
+        df = df[~df["path_to_image"].isin(MISSING_IMAGES)].reset_index(drop=True)
+        split = df["split"].map(SPLIT_MAPPING)
+        assert split.notna().all(), set(df["split"])
+        # train/patient00001/study1/view1_frontal.jpg -> image id patient00001_study1_view1_frontal and
+        # PNG/train/patient00001/study1/view1_frontal.png
+        stem = df["path_to_image"].str.removesuffix(".jpg")
+        parts = stem.str.split("/", expand=True)
+        assert (parts[1] == df["deid_patient_id"]).all()
+        df = pd.DataFrame(
+            {
+                "image_id": parts[1] + "_" + parts[2] + "_" + parts[3],
+                "patient_id": df["deid_patient_id"],
+                "study_id": parts[1] + "_" + parts[2],
+                "split": split,
+                # ap_pa is AP / PA / LL / RL and empty for laterals
+                "view_raw": df["ap_pa"].fillna(df["frontal_lateral"]),
+                "rel_path": "PNG/" + stem + ".png",
+            }
         )
-        df["rel_path"] = "PNG/" + folder + "/" + parts[0] + "/" + parts[1] + "/" + parts[2] + ".png"
         df["width"], df["height"] = read_image_sizes(
             [str(_path / p) for p in df["rel_path"]],
             desc="Reading chexpertplus image sizes",
