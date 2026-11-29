@@ -1,6 +1,8 @@
 import hashlib
 import os
+import random
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from multiprocessing import Pool
 
 import numpy as np
@@ -152,3 +154,80 @@ def load_cached_images(
     print(f"Using cached images under {root}")
     print("===================================================")
     return CachedImages(src_paths=src_paths, cache_paths=cache_paths, reader=reader)
+
+
+def _cache_matches(args: tuple[str, str, SourceReader]) -> str | None:
+    # None if the cached image equals a fresh preprocess of its source, else why not
+    src, dst, reader = args
+    try:
+        fresh = downsample_short_edge(reader(src))
+        with Image.open(dst) as cached:
+            cached.load()
+    except Exception as e:
+        return f"{dst}: {e!r}"
+    if (fresh.mode, fresh.size) != (cached.mode, cached.size):
+        return f"{dst}: cached {cached.mode} {cached.size}, fresh {fresh.mode} {fresh.size}"
+    if not np.array_equal(np.asarray(fresh), np.asarray(cached)):
+        return f"{dst}: pixels differ from a fresh preprocess of {src}"
+    return None
+
+
+@dataclass
+class CacheReport:
+    name: str
+    root: str
+    n_expected: int
+    missing: list[str] = field(default_factory=list)  # expected cache files that don't exist
+    tmp_files: list[str] = field(default_factory=list)  # left by an interrupted build
+    extra: list[str] = field(default_factory=list)  # files no expected image maps to (harmless)
+    n_sampled: int = 0
+    mismatched: list[str] = field(default_factory=list)  # sampled images that differ from a fresh preprocess
+    # md5 over the sorted (cache path, size) of the expected files, to compare copies of a cache across hosts
+    digest: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not (self.missing or self.tmp_files or self.mismatched)
+
+
+def check_image_cache(
+    *,  # enforce kwargs
+    name: str,
+    dataset_path: str,
+    rel_paths: Sequence[str],
+    reader: SourceReader,
+    n_sample: int,
+    seed: int = 0,
+    num_workers: int = 1,
+) -> CacheReport:
+    """Check the cache of the given images is complete and current: every image is cached, no partial files are
+    left, and a random sample of `n_sample` cached images equals a fresh preprocess of the source (catches
+    preprocessing changes made without bumping CACHE_VERSION). Ignores and never writes completeness markers."""
+    root = get_cache_root(name)
+    expected = {os.path.splitext(p)[0] + ".png": p for p in rel_paths}
+    report = CacheReport(name=name, root=root, n_expected=len(expected))
+
+    sizes = {}
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            path = os.path.join(dirpath, fn)
+            rel = os.path.relpath(path, root)
+            if rel in expected:
+                sizes[rel] = os.stat(path).st_size
+            elif fn.endswith(".tmp.png"):
+                report.tmp_files.append(rel)
+            elif not (dirpath == root and fn.startswith("_complete_")):
+                report.extra.append(rel)
+    report.missing = sorted(set(expected) - set(sizes))
+    report.tmp_files.sort()
+    report.extra.sort()
+    report.digest = hashlib.md5("".join(f"{k}\t{sizes[k]}\n" for k in sorted(sizes)).encode("utf-8")).hexdigest()
+
+    present = sorted(sizes)
+    sample = random.Random(seed).sample(present, min(n_sample, len(present)))
+    todo = [(os.path.join(dataset_path, expected[k]), os.path.join(root, k), reader) for k in sample]
+    report.n_sampled = len(todo)
+    with Pool(num_workers) as pool:
+        results = pool.imap_unordered(_cache_matches, todo, chunksize=8)
+        report.mismatched = sorted(r for r in tqdm(results, total=len(todo), desc=f"Re-deriving {name}") if r)
+    return report
