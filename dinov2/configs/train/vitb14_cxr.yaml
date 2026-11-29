@@ -20,6 +20,8 @@ student:
   block_chunks: 4
   drop_path_rate: 0.30
   pretrained_weights: REQUIRED_ON_COMMAND_LINE
+  # the released dinov2_vitb14_pretrain.pth (dl.fbaipublicfiles.com/dinov2), pre-pulled to /opt/gpudata/models/dinov2/
+  pretrained_weights_sha256: 0b8b82f85de91b424aded121c7e1dcc2b7bc6d0adeea651bf73a13307fad8c73
 teacher:
   warmup_teacher_temp_epochs: 50
 optim:
