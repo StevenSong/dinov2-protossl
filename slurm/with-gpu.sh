@@ -9,7 +9,7 @@
 set -euo pipefail
 
 usage="usage: slurm/with-gpu.sh [--job <id>] <command> [args...] | --status"
-dir=${PROTOSSL_RUN_ROOT:-$HOME/protossl-run}/dev-gpu
+dir=${PROTOSSL_DINO_RUN_ROOT:-$HOME/protossl-dino-run}/dev-gpu
 max_age=180 # seconds since the job last touched its lease (it does so every 60)
 
 # Sets job_id node gpu_index gpu_uuid end_time state left from lease file $1.

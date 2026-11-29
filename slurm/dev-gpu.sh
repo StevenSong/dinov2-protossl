@@ -4,7 +4,7 @@
 #
 #   sbatch slurm/dev-gpu.sh     (1 GPU for 8 hours; override with --gres / --time)
 #
-# The lease ~/protossl-run/dev-gpu/<job-id> names the GPUs by UUID for slurm/with-gpu.sh;
+# The lease ~/protossl-dino-run/dev-gpu/<job-id> names the GPUs by UUID for slurm/with-gpu.sh;
 # touched every minute and removed on exit, so a dead job's lease goes stale.
 #SBATCH --job-name=dev-gpu
 #SBATCH --nodelist=kg35-nvl01
@@ -17,7 +17,7 @@ set -euo pipefail
 [[ -n ${SLURM_JOB_ID:-} && -n ${CUDA_VISIBLE_DEVICES:-} ]] ||
   { echo "submit with sbatch and --gres=gpu:N" >&2; exit 1; }
 
-dir=${PROTOSSL_RUN_ROOT:-$HOME/protossl-run}/dev-gpu
+dir=${PROTOSSL_DINO_RUN_ROOT:-$HOME/protossl-dino-run}/dev-gpu
 lease=$dir/$SLURM_JOB_ID
 mkdir -p "$dir"
 

@@ -3,18 +3,18 @@
 #
 #   job.sh <commit-sha> <repo-url> <command> [args...]
 #
-# On every node of the job, makes sure ~/protossl-run/commits/<sha>/ holds a shallow clone
+# On every node of the job, makes sure ~/protossl-dino-run/commits/<sha>/ holds a shallow clone
 # of that commit with its uv env (never modified once built, so commits can't
 # interfere), then runs <command> there once. Without Slurm, the same steps run on the
 # local host.
 #
-#   ~/protossl-run/ (PROTOSSL_RUN_ROOT): commits/<sha>/, uv-cache/ python/ bin/ (same
+#   ~/protossl-dino-run/ (PROTOSSL_DINO_RUN_ROOT): commits/<sha>/, uv-cache/ python/ bin/ (same
 #   filesystem, so venvs hard-link), logs/<job-id>.out, setup.lock
-#   PROTOSSL_SHARED_ROOT/logs/<job-id>.out: the log, copied once when the job ends
+#   PROTOSSL_DINO_SHARED_ROOT/logs/<job-id>.out: the log, copied once when the job ends
 #
 # Slurm doesn't confine jobs, so --cpus-per-task is the job's CPU share only by
 # agreement. Default 72: a GPU's even share of a node.
-#SBATCH --output=/tmp/protossl-%j.out
+#SBATCH --output=/tmp/protossl-dino-%j.out
 #SBATCH --cpus-per-task=72
 set -euo pipefail
 
@@ -25,7 +25,7 @@ shift 2
 (($#)) || { echo "$usage" >&2; exit 1; }
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit sha: $sha" >&2; exit 1; }
 
-root=${PROTOSSL_RUN_ROOT:-$HOME/protossl-run}
+root=${PROTOSSL_DINO_RUN_ROOT:-$HOME/protossl-dino-run}
 log=$root/logs/${SLURM_JOB_ID:-local-$$}.out
 mkdir -p "$root/logs"
 # Slurm's log is node-local /tmp; from here on everything also goes to the run root.
@@ -40,7 +40,7 @@ publish_log() {
   exec 1>&3 2>&4 # back to Slurm's log; tee sees EOF and drains
   wait "$tee_pid" || true
   if [[ -n ${SLURM_JOB_ID:-} ]]; then
-    local dest=${PROTOSSL_SHARED_ROOT:-/shared/gpudata/songs1/protossl-shared}/logs
+    local dest=${PROTOSSL_DINO_SHARED_ROOT:-/shared/gpudata/songs1/protossl-dino-shared}/logs
     mkdir -p "$dest" && cp "$log" "$dest/.$SLURM_JOB_ID.out.tmp" &&
       mv "$dest/.$SLURM_JOB_ID.out.tmp" "$dest/$SLURM_JOB_ID.out" ||
       echo "could not copy $log to $dest" >&2
@@ -87,7 +87,7 @@ fi
 
 dir=$root/commits/$sha
 cd "$dir"
-export VIRTUAL_ENV=$dir/.venv PATH=$dir/.venv/bin:$PATH PROTOSSL_COMMIT=$sha
+export VIRTUAL_ENV=$dir/.venv PATH=$dir/.venv/bin:$PATH PROTOSSL_DINO_COMMIT=$sha
 # Cap BLAS/OpenMP thread pools at --cpus-per-task (they default to the whole node).
 if [[ -n ${SLURM_JOB_ID:-} ]]; then
   ncpu=$SLURM_CPUS_PER_TASK

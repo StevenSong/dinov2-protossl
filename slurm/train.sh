@@ -14,18 +14,18 @@
 # Global batch = GPUs x train.batch_size_per_gpu; the config's OFFICIAL_EPOCH_LENGTH and lr
 # assume 640, so override them with fewer GPUs.
 #
-# output_dir is node-local, ~/protossl-run/train/<job-id>/ on every node (FSDP checkpoints
+# output_dir is node-local, ~/protossl-dino-run/train/<job-id>/ on every node (FSDP checkpoints
 # are rank-sharded). When training ends, rank 0's node exports the last teacher checkpoint
 # and publishes config, metrics, that checkpoint and its export to
-# PROTOSSL_SHARED_ROOT/train/<job-id>/.
+# PROTOSSL_DINO_SHARED_ROOT/train/<job-id>/.
 set -euo pipefail
 
-[[ -n ${SLURM_JOB_ID:-} && -n ${PROTOSSL_COMMIT:-} ]] ||
+[[ -n ${SLURM_JOB_ID:-} && -n ${PROTOSSL_DINO_COMMIT:-} ]] ||
   { echo "run through slurm/submit.sh (needs a Slurm job and slurm/job.sh's env)" >&2; exit 1; }
 (($#)) || { echo "usage: slurm/train.sh --config-file <yaml> [key=value ...]" >&2; exit 1; }
 
-root=${PROTOSSL_RUN_ROOT:-$HOME/protossl-run}
-shared=${PROTOSSL_SHARED_ROOT:-/shared/gpudata/songs1/protossl-shared}
+root=${PROTOSSL_DINO_RUN_ROOT:-$HOME/protossl-dino-run}
+shared=${PROTOSSL_DINO_SHARED_ROOT:-/shared/gpudata/songs1/protossl-dino-shared}
 out=$root/train/$SLURM_JOB_ID
 nodes=$SLURM_JOB_NUM_NODES
 

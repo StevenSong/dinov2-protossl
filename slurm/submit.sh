@@ -41,4 +41,4 @@ if ! GIT_TERMINAL_PROMPT=0 git -C "$probe" fetch -q --depth 1 "$url" "$sha" 2>/d
   exit 1
 fi
 
-sbatch --job-name=protossl "${sbatch_args[@]}" slurm/job.sh "$sha" "$url" "$@"
+sbatch --job-name=protossl-dino "${sbatch_args[@]}" slurm/job.sh "$sha" "$url" "$@"
