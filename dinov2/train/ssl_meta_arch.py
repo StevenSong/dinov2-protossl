@@ -9,6 +9,7 @@ import random
 
 import torch
 from torch import nn
+from torch.distributed.fsdp._traversal_utils import _get_fsdp_states
 
 from dinov2.loss import DINOLoss, iBOTPatchLoss, KoLeoLoss
 from dinov2.models import build_model_from_cfg
@@ -27,6 +28,14 @@ except ImportError:
 
 
 logger = logging.getLogger("dinov2")
+
+_FSDP_STREAM_ATTRS = (
+    "_default_stream",
+    "_unshard_stream",
+    "_post_backward_stream",
+    "_pre_unshard_stream",
+    "_all_reduce_stream",
+)
 
 
 def _random_window(tokens, grid_size, window_size):
@@ -550,9 +559,13 @@ class SSLMetaArch(nn.Module):
     def fsdp_synchronize_streams(self):
         if self.need_to_synchronize_fsdp_streams:
             torch.cuda.synchronize()
-            self.student.dino_head._streams = (
-                self.teacher.dino_head._streams
-            ) = self.student.backbone._streams = self.teacher.backbone._streams
+            # every FSDP root and its nested instances use the teacher backbone's streams. torch >= 2.1 has no
+            # _streams dict: these are the attributes FSDP's lazy init shares from a root to its nested instances
+            streams = {name: getattr(self.teacher.backbone, name) for name in _FSDP_STREAM_ATTRS}
+            for root in (self.student.backbone, self.student.dino_head, self.teacher.dino_head):
+                for state in _get_fsdp_states(root):
+                    for name, stream in streams.items():
+                        setattr(state, name, stream)
             self.need_to_synchronize_fsdp_streams = False
 
     def update_teacher(self, m):

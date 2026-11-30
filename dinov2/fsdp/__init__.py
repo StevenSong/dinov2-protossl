@@ -64,9 +64,9 @@ def is_sharded_fsdp(x):
 
 def free_if_fsdp(x):
     if is_sharded_fsdp(x):
-        handles = x._handles
-        true_list = [True for h in handles]
-        _reshard(x, handles, true_list)
+        # torch >= 2.1: one handle per FSDP instance (None if it owns no parameters), not a _handles list
+        if x._handle is not None:
+            _reshard(x, x._handle, True)
 
 
 def get_fsdp_modules(x):
