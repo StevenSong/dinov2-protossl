@@ -2,6 +2,7 @@
 #   python -m pytest tests
 # backbones are replaced by small stubs (the real ViT needs xformers for multi-crop forwards), no FSDP
 import copy
+import math
 import random
 
 import pytest
@@ -11,8 +12,10 @@ from omegaconf import OmegaConf
 from torch import nn
 
 import dinov2.loss.ibot_patch_loss
+import dinov2.train.ssl_meta_arch
 from dinov2.configs import dinov2_default_config
 from dinov2.data import MaskingGenerator, collate_data_and_cast
+from dinov2.loss import KoLeoLoss
 from dinov2.layers.prototype_head import PrototypeHead
 from dinov2.train.ssl_meta_arch import SSLMetaArch, _random_window
 from protossl_rad.prototypes import PrototypeBank, subtract_cls
@@ -120,41 +123,63 @@ def manual_loss(model, data):
     masks, idx = data["collated_masks"], data["mask_indices_list"]
     rows, anchors = idx // n_patches, idx % n_patches
     n_terms = 2 + 2 * N_LOCAL
+    scale = cfg.proto.logit_scale
 
     with torch.no_grad():
         t_out = teacher.backbone(data["collated_global_crops"])
         t_tokens = subtract_cls(t_out["x_norm_clstoken"], t_out["x_norm_patchtokens"])
-        t_act = t_bank(t_tokens, g_grid).activations
+        t_act = scale * t_bank(t_tokens, g_grid).activations
         # crop A's teacher is the target of crop B's student and vice versa
         t_targets = F.softmax(torch.cat(t_act.chunk(2)[::-1]) / TEACHER_TEMP, dim=-1)
-        t_ibot = F.softmax(t_bank.anchored(t_tokens, g_grid, rows=rows, anchors=anchors).activations / TEACHER_TEMP, -1)
+        t_ibot = scale * t_bank.anchored(t_tokens, g_grid, rows=rows, anchors=anchors).activations
+        t_ibot = F.softmax(t_ibot / TEACHER_TEMP, -1)
 
     s_global, s_local = student.backbone(
         [data["collated_global_crops"], data["collated_local_crops"]], masks=[masks, None]
     )
     s_tokens = subtract_cls(s_global["x_norm_clstoken"], s_global["x_norm_patchtokens"])
     l_tokens = subtract_cls(s_local["x_norm_clstoken"], s_local["x_norm_patchtokens"])
-    s_act = s_bank(s_tokens, g_grid).activations
-    l_act = s_bank(l_tokens, l_grid).activations
-    s_ibot = s_bank.anchored(s_tokens, g_grid, rows=rows, anchors=anchors, grad_mask=masks).activations
+    s_act = scale * s_bank(s_tokens, g_grid).activations
+    l_act = scale * s_bank(l_tokens, l_grid).activations
+    s_ibot = scale * s_bank.anchored(s_tokens, g_grid, rows=rows, anchors=anchors, grad_mask=masks).activations
 
     local = sum(cross_entropy(t, s).mean() for s in l_act.chunk(N_LOCAL) for t in t_targets.chunk(2)) / n_terms
     global_ = cross_entropy(t_targets, s_act).mean() * 2 / n_terms
     ibot = (cross_entropy(t_ibot, s_ibot) * data["masks_weight"]).sum() / masks.shape[0]
     koleo = cfg.dino.loss_weight * s_bank.koleo_loss()
     coherence = cfg.proto.coherence_loss_weight * s_bank.coherence_loss(cfg.proto.coherence_margin)
-    losses = {
+    total = local + global_ + ibot + koleo + coherence
+    losses = {}
+    if cfg.proto.token_koleo_loss_weight > 0:
+        # the first tokens of each image, see first_tokens
+        sampled = s_tokens[:, : cfg.proto.token_koleo_tokens_per_image].float()
+        token_koleo = cfg.proto.token_koleo_loss_weight * sum(
+            KoLeoLoss()(crop.flatten(0, 1)) for crop in sampled.chunk(2)
+        )
+        losses["token_koleo_loss"] = token_koleo
+        total = total + token_koleo
+    losses |= {
         "dino_local_crops_loss": local,
         "dino_global_crops_loss": global_,
         "ibot_loss": ibot / 2,
         "koleo_loss": koleo,
         "coherence_loss": coherence,
     }
-    return local + global_ + ibot + koleo + coherence, losses
+    return total, losses
 
 
-def test_forward_backward_matches_manual():
-    model = make_model(make_cfg())
+@pytest.fixture
+def first_tokens(monkeypatch):
+    # deterministic token sampling for the token KoLeo, so the manual loss can repeat it
+    monkeypatch.setattr(dinov2.train.ssl_meta_arch, "_sample_tokens", lambda tokens, n: tokens[:, :n])
+
+
+@pytest.mark.parametrize(
+    "proto",
+    [{}, {"logit_scale": 3.7}, {"token_koleo_loss_weight": 0.5, "token_koleo_tokens_per_image": 3}],
+)
+def test_forward_backward_matches_manual(proto, first_tokens):
+    model = make_model(make_cfg(proto=proto))
     reference = copy.deepcopy(model)
     data = make_batch()
 
@@ -186,6 +211,8 @@ def test_diagnostics_logged():
         "diag_window_gap_mean",
         "diag_window_gap_std",
         "diag_teacher_perplexity",
+        "diag_teacher_entropy",
+        "diag_token_alignment",
         "diag_bank_norm",
         "diag_bank_worst_within_dist",
         "diag_bank_within_cos",
@@ -193,6 +220,8 @@ def test_diagnostics_logged():
     }
     assert all(torch.isfinite(loss_dict[k]) and not loss_dict[k].requires_grad for k in diag)
     assert 1 <= loss_dict["diag_teacher_perplexity"] <= model.cfg.proto.n_prototypes
+    assert 0 <= loss_dict["diag_teacher_entropy"] <= math.log(model.cfg.proto.n_prototypes) + 1e-4
+    assert 0 <= loss_dict["diag_token_alignment"] <= 1 + 1e-4
     # bank initialized normalized, KoLeo/coherence see the same bank
     torch.testing.assert_close(loss_dict["diag_bank_norm"], torch.tensor(1.0))
 
@@ -242,6 +271,15 @@ def test_koleo_weight_override():
     loss_dict = model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
     bank = model.student.dino_head.last_layer
     torch.testing.assert_close(loss_dict["koleo_loss"], 0.25 * bank.koleo_loss())
+
+
+def test_sample_tokens():
+    tokens = torch.randn(3, 10, 4)
+    sampled = dinov2.train.ssl_meta_arch._sample_tokens(tokens, 6)
+    assert sampled.shape == (3, 6, 4)
+    for image, picks in zip(tokens, sampled):
+        rows = [(image == t).all(-1).nonzero().item() for t in picks]
+        assert len(set(rows)) == 6  # distinct tokens of the same image
 
 
 def test_random_window():

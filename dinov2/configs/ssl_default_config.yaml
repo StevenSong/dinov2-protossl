@@ -68,6 +68,15 @@ proto:
   koleo_loss_weight: null  # KoLeo over subprototypes (neighbors from other prototypes only); null = dino.loss_weight
   coherence_loss_weight: 3.0e-3  # ProtoViT default, on the loss summed over prototypes
   coherence_margin: 0.0
+  # bank activations (mean cosines, [-1, 1]) are multiplied by this before the DINO / iBOT softmaxes, the same as
+  # dividing both temperatures by it: random-init cosines in the backbone's dim spread too little for the DINOv2
+  # temperatures
+  logit_scale: 1.0
+  # KoLeo on CLS-subtracted student patch tokens (the bank's input), sampled per global crop image, per crop as DINOv2's
+  # CLS KoLeo: keeps the backbone from mapping every token of every image to one vector; 0 = off. it only sees the
+  # student, so with student.drop_path_rate > 0 the full-depth teacher can still collapse
+  token_koleo_loss_weight: 0.0
+  token_koleo_tokens_per_image: 8
 train:
   batch_size_per_gpu: 64
   dataset_path: ImageNet:split=TRAIN

@@ -8,6 +8,7 @@ import logging
 import random
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.distributed.fsdp._traversal_utils import _get_fsdp_states
 
@@ -43,6 +44,12 @@ def _random_window(tokens, grid_size, window_size):
     (h, w), (wh, ww) = grid_size, (min(window_size[0], grid_size[0]), min(window_size[1], grid_size[1]))
     top, left = random.randint(0, h - wh), random.randint(0, w - ww)
     return tokens.unflatten(1, (h, w))[:, top : top + wh, left : left + ww].flatten(1, 2)
+
+
+def _sample_tokens(tokens, n):
+    # (B, N, D) -> (B, n, D), n distinct random tokens of each image
+    idx = torch.rand(tokens.shape[:2], device=tokens.device).argsort(dim=1)[:, :n]
+    return tokens.gather(1, idx[..., None].expand(-1, -1, tokens.shape[-1]))
 
 
 class SSLMetaArch(nn.Module):
@@ -116,6 +123,9 @@ class SSLMetaArch(nn.Module):
                 cfg.dino.loss_weight if cfg.proto.koleo_loss_weight is None else cfg.proto.koleo_loss_weight
             )
             self.proto_coherence_loss_weight = cfg.proto.coherence_loss_weight
+            self.proto_token_koleo_loss_weight = cfg.proto.token_koleo_loss_weight
+            if self.proto_token_koleo_loss_weight > 0:
+                self.token_koleo_loss = KoLeoLoss()
             dino_head = partial(
                 PrototypeHead,
                 n_prototypes=cfg.proto.n_prototypes,
@@ -449,6 +459,7 @@ class SSLMetaArch(nn.Module):
         ibot_loss_scale = 1.0 / n_global_crops
 
         patch_size = self.cfg.student.patch_size
+        logit_scale = self.cfg.proto.logit_scale
         global_grid = (global_crops.shape[-2] // patch_size, global_crops.shape[-1] // patch_size)
         local_grid = (local_crops.shape[-2] // patch_size, local_crops.shape[-1] // patch_size)
         # masked patch i of global crop row r is the anchor on both sides; teacher and student each pick their own
@@ -468,6 +479,8 @@ class SSLMetaArch(nn.Module):
                 image_queries["window"] = (_random_window(teacher_tokens, global_grid, local_grid), local_grid)
             patch_queries = {"ibot": (teacher_tokens, global_grid, ibot_rows, ibot_anchors, None)} if do_ibot else None
             teacher_head_out = self.teacher.dino_head(image_queries, patch_queries)
+            # every teacher output is an activation; scaled before centering, so the window gap is in logit units too
+            teacher_head_out = {k: logit_scale * v for k, v in teacher_head_out.items()}
             # chunked and cat'd in reverse so A is matched to B in the global crops dino loss
             teacher_global = teacher_head_out["global"].chunk(n_global_crops)
             teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered = self.teacher_targets(
@@ -484,6 +497,12 @@ class SSLMetaArch(nn.Module):
                 loss_dict["diag_window_gap_std"] = gap.float().std(dim=-1).mean()  # softmax ignores a uniform shift
             target_mean = teacher_dino_softmaxed_centered_list.flatten(0, 1).float().mean(dim=0)
             loss_dict["diag_teacher_perplexity"] = torch.special.entr(target_mean).sum().exp()
+            # per-image target entropy: ln(P) when every target is uniform even if the batch mean is too
+            loss_dict["diag_teacher_entropy"] = (
+                torch.special.entr(teacher_dino_softmaxed_centered_list.float()).sum(-1).mean()
+            )
+            # length of the mean normalized teacher token of an image: -> 1 as the backbone maps all its tokens to one
+            loss_dict["diag_token_alignment"] = F.normalize(teacher_tokens.float(), dim=-1).mean(1).norm(dim=-1).mean()
         reshard_fsdp_model(self.teacher)
 
         # student
@@ -508,6 +527,9 @@ class SSLMetaArch(nn.Module):
         student_head_out = self.student.dino_head(
             image_queries, patch_queries, regularize=True, coherence_margin=self.cfg.proto.coherence_margin
         )
+        # only the activations, not the bank losses and statistics
+        for k in (*image_queries, *(patch_queries or {})):
+            student_head_out[k] = logit_scale * student_head_out[k]
 
         if n_local_crops > 0:
             dino_local_crops_loss = self.dino_loss(
@@ -533,6 +555,13 @@ class SSLMetaArch(nn.Module):
         loss_dict["koleo_loss"] = koleo_loss
         loss_dict["coherence_loss"] = coherence_loss
         loss_accumulator += koleo_loss + coherence_loss
+        if self.proto_token_koleo_loss_weight > 0:
+            sampled = _sample_tokens(student_global_tokens, self.cfg.proto.token_koleo_tokens_per_image).float()
+            token_koleo_loss = self.proto_token_koleo_loss_weight * sum(
+                self.token_koleo_loss(crop.flatten(0, 1)) for crop in sampled.chunk(n_global_crops)
+            )
+            loss_dict["token_koleo_loss"] = token_koleo_loss
+            loss_accumulator += token_koleo_loss
         loss_dict.update({f"diag_{k}": v for k, v in student_head_out.items() if k.startswith("bank_")})
 
         if do_ibot:
