@@ -13,8 +13,9 @@
 # The rails aren't routed to each other, and NCCL rings that cross between nodes from one
 # rail to the other hang. On one rail (pick it by hand: scontrol show node -> GresUsed), NCCL
 # is limited to that rail's NIC. On whole nodes (an even count), NCCL uses rings only and
-# every other node lists its GPUs in reverse, so each inter-node hop stays on one rail; that
-# workaround isn't confirmed to avoid the hang (NVIDIA/nccl#2345). A hung collective aborts
+# every other node lists its GPUs in reverse, so each inter-node hop stays on one rail; this
+# needs NCCL >= 2.30.7 (pinned in pyproject.toml), older NCCL still builds cross-rail rings
+# (NVIDIA/nccl#2345). A hung collective aborts
 # the job after torch's NCCL timeout (10 min). Single-node jobs need no network.
 # Global batch = GPUs x train.batch_size_per_gpu; the config's OFFICIAL_EPOCH_LENGTH and lr
 # assume 640, so override them with fewer GPUs.
@@ -56,7 +57,7 @@ if ((nodes > 1)); then
     nics=${rail_nic[h200_rail0]},${rail_nic[h200_rail1]}
     export NCCL_ALGO=Ring
     reverse_odd_nodes=1
-    echo "whole nodes on both rails: NCCL_ALGO=Ring, GPUs reversed on odd nodes (unconfirmed workaround)"
+    echo "whole nodes on both rails: NCCL_ALGO=Ring, GPUs reversed on odd nodes"
   else
     echo "multi-node needs --gres=gpu:h200_rail0:2 (or rail1), or --gres=gpu:4 on an even number of" \
       "nodes; got $tres on $nodes nodes: cross-rail rings hang" >&2
