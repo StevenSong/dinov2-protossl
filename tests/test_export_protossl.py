@@ -9,6 +9,7 @@ from omegaconf import OmegaConf
 from dinov2.configs import dinov2_default_config
 from dinov2.data.cxr.augmentations import RAD_DINO_MEAN, RAD_DINO_STD
 from dinov2.models.vision_transformer import vit_small
+from dinov2.train.check_export import load_teacher, max_differences
 from dinov2.train.export_protossl import BANK_KEY, export_protossl, get_args_parser, main
 from dinov2.train.ssl_meta_arch import SSLMetaArch
 from dinov2.utils.utils import _flat_block_key
@@ -105,6 +106,11 @@ def test_export_roundtrip(tmp_path):
 
     with pytest.raises(FileExistsError):
         main(get_args_parser().parse_args(args))
+
+    # check_export's comparison, which runs on GPU with xformers on the dinov2 side; identical kernels here
+    reloaded = load_teacher(cfg, str(checkpoint)).eval()
+    diffs = max_differences(reloaded, vit, bank, SIZES, batch_size=2, seed=0)
+    assert len(diffs) == 3 * len(SIZES) and set(diffs.values()) == {0.0}
 
 
 def test_export_rejects_non_proto_runs():
