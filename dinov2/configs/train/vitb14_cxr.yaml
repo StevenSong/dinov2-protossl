@@ -4,6 +4,13 @@
 #   student.pretrained_weights=<path to dinov2_vitb14_pretrain.pth>  (RAD-DINO's `pretrained: true`, ignored here)
 proto:
   enabled: true
+  # at init the bank's mean cosines barely differ between prototypes, so at the DINOv2 temperatures every target is
+  # uniform; 3.7 brings their spread to a randomly initialized DINOHead's
+  logit_scale: 3.7
+  # without it the backbone maps every token of every image to one vector within a few hundred iterations
+  token_koleo_loss_weight: 0.1
+  # margin 0 merges each prototype's subprototypes into one; 0.3 stops the pull at pairwise cosine 0.7
+  coherence_margin: 0.3
 dino:
   koleo_loss_weight: 0  # replaced by the prototype KoLeo (proto.koleo_loss_weight)
 train:
@@ -18,7 +25,9 @@ student:
   arch: vit_base
   patch_size: 14
   block_chunks: 4
-  drop_path_rate: 0.30
+  # RAD-DINO: 0.30. the token KoLeo only sees the student, and with stochastic depth the full-depth teacher still
+  # collapses
+  drop_path_rate: 0.0
   pretrained_weights: REQUIRED_ON_COMMAND_LINE
   # the released dinov2_vitb14_pretrain.pth (dl.fbaipublicfiles.com/dinov2), pre-pulled to /opt/gpudata/models/dinov2/
   pretrained_weights_sha256: 0b8b82f85de91b424aded121c7e1dcc2b7bc6d0adeea651bf73a13307fad8c73
