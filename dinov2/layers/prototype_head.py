@@ -39,12 +39,14 @@ class PrototypeHead(nn.Module):
         *,  # enforce kwargs
         regularize: bool = False,
         coherence_margin: float = 0.0,
+        subprototype_max_cos: float | None = None,
     ) -> dict[str, torch.Tensor]:
         """
         image_queries: name -> (tokens (B, N, D), grid), image-level matching -> activations (B, P)
         patch_queries: name -> (tokens, grid, rows, anchors, grad_mask), matching anchored at patch anchors[q] of image
             rows[q] -> activations (Q, P), see PrototypeBank.anchored
-        regularize: also return the "koleo" and "coherence" losses and the bank statistics (as "bank_<name>")
+        regularize: also return the "koleo" and "coherence" losses, "separation" if subprototype_max_cos is given, and
+            the bank statistics (as "bank_<name>")
         """
         bank = self.last_layer
         out = {name: bank(tokens, grid).activations for name, (tokens, grid) in image_queries.items()}
@@ -53,5 +55,7 @@ class PrototypeHead(nn.Module):
         if regularize:
             out["koleo"] = bank.koleo_loss()
             out["coherence"] = bank.coherence_loss(coherence_margin)
+            if subprototype_max_cos is not None:
+                out["separation"] = bank.separation_loss(subprototype_max_cos)
             out.update({f"bank_{k}": v for k, v in bank.statistics().items()})
         return out

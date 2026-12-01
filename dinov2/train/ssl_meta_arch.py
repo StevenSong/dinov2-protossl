@@ -13,6 +13,7 @@ from torch import nn
 from torch.distributed.fsdp._traversal_utils import _get_fsdp_states
 
 from dinov2.loss import DINOLoss, iBOTPatchLoss, KoLeoLoss
+from dinov2.loss.sinkhorn_knopp import sinkhorn_knopp
 from dinov2.models import build_model_from_cfg
 from dinov2.layers import DINOHead
 from dinov2.utils.utils import has_batchnorms, load_backbone_weights
@@ -123,6 +124,7 @@ class SSLMetaArch(nn.Module):
                 cfg.dino.loss_weight if cfg.proto.koleo_loss_weight is None else cfg.proto.koleo_loss_weight
             )
             self.proto_coherence_loss_weight = cfg.proto.coherence_loss_weight
+            self.proto_separation_loss_weight = cfg.proto.separation_loss_weight
             self.proto_token_koleo_loss_weight = cfg.proto.token_koleo_loss_weight
             if self.proto_token_koleo_loss_weight > 0:
                 self.token_koleo_loss = KoLeoLoss()
@@ -196,10 +198,14 @@ class SSLMetaArch(nn.Module):
         n_masked_patches,
         n_masked_patches_tensor,
         teacher_temp,
+        sources=None,
+        masked_sources=None,
     ):
         """
         centered and sharpened (or Sinkhorn-Knopp) teacher outputs: DINO targets (n_global_crops, B, out_dim) and iBOT
-        targets for the masked patches (None if masked_teacher_patch_tokens_after_head is None)
+        targets for the masked patches (None if masked_teacher_patch_tokens_after_head is None). sources (rows of
+        teacher_cls_tokens_after_head) and masked_sources (masked patches): source dataset ids, for
+        train.centering=sinkhorn_knopp_per_source only
         """
         do_ibot = masked_teacher_patch_tokens_after_head is not None
         masked_teacher_ibot_softmaxed_centered = None
@@ -226,6 +232,19 @@ class SSLMetaArch(nn.Module):
                     masked_teacher_patch_tokens_after_head,
                     teacher_temp=teacher_temp,
                     n_masked_patches_tensor=n_masked_patches_tensor,
+                )
+
+        elif self.cfg.train.centering == "sinkhorn_knopp_per_source":
+            # ProtoSSL: each source dataset's samples are balanced over the prototypes on their own, so no prototype
+            # can be one source's. only the targets use the sources: the trained model takes none
+            if sources is None or (do_ibot and masked_sources is None):
+                raise ValueError("sinkhorn_knopp_per_source needs the source of every sample")
+            teacher_dino_softmaxed_centered_list = sinkhorn_knopp(
+                teacher_cls_tokens_after_head, teacher_temp, groups=sources
+            ).view(n_global_crops, -1, *teacher_cls_tokens_after_head.shape[1:])
+            if do_ibot:
+                masked_teacher_ibot_softmaxed_centered = sinkhorn_knopp(
+                    masked_teacher_patch_tokens_after_head, teacher_temp, groups=masked_sources
                 )
 
         else:
@@ -466,6 +485,11 @@ class SSLMetaArch(nn.Module):
         # anchor subprototype and greedy chain there
         n_patches = global_grid[0] * global_grid[1]
         ibot_rows, ibot_anchors = mask_indices_list // n_patches, mask_indices_list % n_patches
+        # source dataset of each global crop row (crop-major, so the same for both crops) and of each masked patch
+        global_sources = masked_sources = None
+        if "sources" in images:
+            global_sources = images["sources"].to(device, non_blocking=True).repeat(n_global_crops)
+            masked_sources = global_sources[ibot_rows]
 
         loss_dict = {}
 
@@ -490,6 +514,8 @@ class SSLMetaArch(nn.Module):
                 n_masked_patches=n_masked_patches,
                 n_masked_patches_tensor=n_masked_patches_tensor,
                 teacher_temp=teacher_temp,
+                sources=global_sources,
+                masked_sources=masked_sources,
             )
             if n_local_crops > 0:
                 gap = teacher_head_out["global"] - teacher_head_out["window"]  # (2B, P)
@@ -525,7 +551,11 @@ class SSLMetaArch(nn.Module):
         if do_ibot:
             patch_queries = {"ibot": (student_global_tokens, global_grid, ibot_rows, ibot_anchors, masks)}
         student_head_out = self.student.dino_head(
-            image_queries, patch_queries, regularize=True, coherence_margin=self.cfg.proto.coherence_margin
+            image_queries,
+            patch_queries,
+            regularize=True,
+            coherence_margin=self.cfg.proto.coherence_margin,
+            subprototype_max_cos=self.cfg.proto.subprototype_max_cos,
         )
         # only the activations, not the bank losses and statistics
         for k in (*image_queries, *(patch_queries or {})):
@@ -555,6 +585,10 @@ class SSLMetaArch(nn.Module):
         loss_dict["koleo_loss"] = koleo_loss
         loss_dict["coherence_loss"] = coherence_loss
         loss_accumulator += koleo_loss + coherence_loss
+        if "separation" in student_head_out:
+            separation_loss = self.proto_separation_loss_weight * student_head_out["separation"]
+            loss_dict["separation_loss"] = separation_loss
+            loss_accumulator += separation_loss
         if self.proto_token_koleo_loss_weight > 0:
             sampled = _sample_tokens(student_global_tokens, self.cfg.proto.token_koleo_tokens_per_image).float()
             token_koleo_loss = self.proto_token_koleo_loss_weight * sum(

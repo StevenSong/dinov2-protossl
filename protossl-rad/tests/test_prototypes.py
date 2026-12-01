@@ -295,6 +295,36 @@ def test_coherence_loss():
     bank.coherence_loss().backward()  # gradient defined for the parameter
 
 
+def test_separation_loss():
+    bank = make_bank(p=5, k=4, d=8)
+    protos = F.normalize(bank.prototypes.detach(), dim=-1)
+    cap = -0.2
+    expected = sum(
+        sum(max(float(protos[p, i] @ protos[p, j]) - cap, 0.0) for i in range(4) for j in range(i + 1, 4)) / 6
+        for p in range(5)
+    )
+    torch.testing.assert_close(bank.separation_loss(cap), torch.tensor(expected))
+    assert bank.separation_loss(1.0) == 0
+    # identical subprototypes are penalized by 1 - cap per prototype, and a step on it pulls them apart
+    with torch.no_grad():
+        bank.prototypes.copy_(bank.prototypes[:, :1].expand_as(bank.prototypes) + 1e-3 * torch.randn(5, 4, 8))
+    torch.testing.assert_close(bank.separation_loss(0.9), torch.tensor(5 * 0.1), atol=1e-4, rtol=0)
+    before = bank.statistics()["closest_within_cos"]
+    bank.separation_loss(0.9).backward()
+    with torch.no_grad():
+        bank.prototypes.sub_(0.1 * bank.prototypes.grad)
+    assert bank.statistics()["closest_within_cos"] < before
+
+
+def test_closest_within_cos():
+    bank = make_bank(p=3, k=4, d=8)
+    protos = F.normalize(bank.prototypes.detach(), dim=-1)
+    expected = sum(max(float(protos[p, i] @ protos[p, j]) for i in range(4) for j in range(4) if i != j) for p in range(3))
+    stats = bank.statistics()
+    torch.testing.assert_close(stats["closest_within_cos"], torch.tensor(expected / 3))
+    assert stats["closest_within_cos"] >= stats["within_cos"]
+
+
 def test_koleo_loss_excludes_peers():
     bank = make_bank(p=8, k=4, d=16)
     flat = F.normalize(bank.prototypes.detach(), dim=-1).flatten(0, 1)

@@ -7,7 +7,16 @@ import torch
 import random
 
 
-def collate_data_and_cast(samples_list, mask_ratio_tuple, mask_probability, dtype, n_tokens=None, mask_generator=None):
+def collate_data_and_cast(
+    samples_list,
+    mask_ratio_tuple,
+    mask_probability,
+    dtype,
+    n_tokens=None,
+    mask_generator=None,
+    with_sources=False,
+):
+    # ProtoSSL: with_sources, the targets are source dataset ids (CXRPretrain) and are returned as "sources" (B,)
     # dtype = torch.half  # TODO: Remove
 
     n_global_crops = len(samples_list[0][0]["global_crops"])
@@ -38,7 +47,7 @@ def collate_data_and_cast(samples_list, mask_ratio_tuple, mask_probability, dtyp
 
     masks_weight = (1 / collated_masks.sum(-1).clamp(min=1.0)).unsqueeze(-1).expand_as(collated_masks)[collated_masks]
 
-    return {
+    out = {
         "collated_global_crops": collated_global_crops.to(dtype),
         "collated_local_crops": collated_local_crops.to(dtype),
         "collated_masks": collated_masks,
@@ -47,3 +56,6 @@ def collate_data_and_cast(samples_list, mask_ratio_tuple, mask_probability, dtyp
         "upperbound": upperbound,
         "n_masked_patches": torch.full((1,), fill_value=mask_indices_list.shape[0], dtype=torch.long),
     }
+    if with_sources:
+        out["sources"] = torch.tensor([s[1] for s in samples_list], dtype=torch.long)
+    return out

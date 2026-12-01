@@ -3,6 +3,7 @@
 # This source code is licensed under the Apache License, Version 2.0
 # found in the LICENSE file in the root directory of this source tree.
 
+import bisect
 from typing import Callable, Optional
 
 from torch.utils.data import Dataset
@@ -15,6 +16,7 @@ class CXRPretrain(Dataset):
         CXRPretrain:split=train:mimic-cxr=/path/to/mimic-cxr:chexpertplus=/path/to/chexpertplus
     where names are from protossl_rad.datasets.cxr.PRETRAIN_DATASETS. Uses the pretraining defaults of
     make_pretrain_dataset (frontal views only, source short edge >= 518px). The cache is under PROTOSSL_RAD_CACHE_DIR.
+    The target is the index of the image's source dataset in the order given.
     """
 
     def __init__(
@@ -34,7 +36,7 @@ class CXRPretrain(Dataset):
 
     def __getitem__(self, index: int):
         image = self.dataset[index]["image"]
-        target = None
+        target = bisect.bisect_right(self.dataset.cumulative_sizes, index)
         if self.transform is not None:
             image = self.transform(image)
         if self.target_transform is not None:

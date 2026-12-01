@@ -68,6 +68,10 @@ proto:
   koleo_loss_weight: null  # KoLeo over subprototypes (neighbors from other prototypes only); null = dino.loss_weight
   coherence_loss_weight: 3.0e-3  # ProtoViT default, on the loss summed over prototypes
   coherence_margin: 0.0
+  # cap on the cosine between two subprototypes of a prototype (the hinge of PrototypeBank.separation_loss), so with
+  # the coherence margin they stay related but not identical; null = off
+  subprototype_max_cos: null
+  separation_loss_weight: 3.0e-3  # as coherence_loss_weight, on the loss summed over prototypes
   # bank activations (mean cosines, [-1, 1]) are multiplied by this before the DINO / iBOT softmaxes, the same as
   # dividing both temperatures by it: random-init cosines in the backbone's dim spread too little for the DINOv2
   # temperatures
@@ -86,7 +90,7 @@ train:
   num_workers: 10
   OFFICIAL_EPOCH_LENGTH: 1250
   cache_dataset: true
-  centering: "centering" # or "sinkhorn_knopp"
+  centering: "centering" # or "sinkhorn_knopp", or (ProtoSSL, CXRPretrain only) "sinkhorn_knopp_per_source"
   cell_augmentation: false
   cxr_augmentation: false
 student:

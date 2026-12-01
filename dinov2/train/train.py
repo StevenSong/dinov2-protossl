@@ -197,6 +197,8 @@ def do_train(cfg, model, resume=False):
             local_crops_size=cfg.crops.local_crops_size,
         )
 
+    # ProtoSSL: per-source centering needs each sample's source dataset, the dataset's target (CXRPretrain only)
+    per_source = cfg.train.centering == "sinkhorn_knopp_per_source"
     collate_fn = partial(
         collate_data_and_cast,
         mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
@@ -204,6 +206,7 @@ def do_train(cfg, model, resume=False):
         n_tokens=n_tokens,
         mask_generator=mask_generator,
         dtype=inputs_dtype,
+        with_sources=per_source,
     )
 
     # setup data loader
@@ -211,7 +214,7 @@ def do_train(cfg, model, resume=False):
     dataset = make_dataset(
         dataset_str=cfg.train.dataset_path,
         transform=data_transform,
-        target_transform=lambda _: (),
+        target_transform=None if per_source else lambda _: (),
     )
     # sampler_type = SamplerType.INFINITE
     sampler_type = SamplerType.SHARDED_INFINITE

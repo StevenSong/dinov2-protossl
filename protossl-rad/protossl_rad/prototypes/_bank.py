@@ -99,6 +99,17 @@ class PrototypeBank(nn.Module):
         worst = dist.flatten(1).max(dim=-1).values
         return F.relu(worst - margin).sum()
 
+    def separation_loss(self, max_cos: float) -> torch.Tensor:
+        """
+        the counterpart of coherence_loss: per prototype, the mean over pairs of its subprototypes of their cosine above
+        max_cos, SUMMED over prototypes. with the coherence margin this keeps subprototypes related but not identical
+        (pairwise cosines in about [1 - margin, max_cos]); the DINO / iBOT gradients alone merge them into one
+        """
+        protos = F.normalize(self.prototypes.float(), dim=-1)
+        i, j = torch.triu_indices(self.n_subprototypes, self.n_subprototypes, offset=1, device=protos.device)
+        cos = (protos[:, i] * protos[:, j]).sum(dim=-1)  # (P, K * (K - 1) / 2)
+        return F.relu(cos - max_cos).mean(dim=-1).sum()
+
     @torch.no_grad()
     def _other_prototype_cosines(self, flat: torch.Tensor) -> torch.Tensor:
         # (P * K, P * K) cosines between subprototypes, -2 (below any cosine) for pairs within the same prototype
@@ -121,7 +132,8 @@ class PrototypeBank(nn.Module):
         """
         collapse diagnostics, all means: raw subprototype norm (weight decay acts on the raw parameter, so a shrinking
         norm raises the effective lr), worst cosine distance between a prototype's own subprototypes (the unhinged
-        coherence term), cosine between a prototype's own subprototypes (-> 1 as they collapse into one) and cosine to
+        coherence term), cosine between a prototype's own subprototypes (-> 1 as they collapse into one; mean pair and
+        closest pair) and cosine to
         the nearest subprototype of another prototype (-> 1 as prototypes collapse onto each other)
         """
         raw = self.prototypes.float()
@@ -135,4 +147,6 @@ class PrototypeBank(nn.Module):
         if self.n_subprototypes > 1:  # no pairs otherwise, and a NaN would trip the trainer's NaN check
             off_diagonal = ~torch.eye(self.n_subprototypes, dtype=torch.bool, device=raw.device)
             stats["within_cos"] = within[:, off_diagonal].mean()
+            # the most similar pair (what separation_loss caps), against within_cos's mean pair
+            stats["closest_within_cos"] = within.masked_fill(~off_diagonal, -2.0).flatten(1).max(dim=-1).values.mean()
         return stats

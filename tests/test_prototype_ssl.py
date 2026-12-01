@@ -83,7 +83,7 @@ def make_model(cfg):
     return model
 
 
-def make_batch(seed=0):
+def make_batch(seed=0, sources=None):
     torch.manual_seed(seed)
     random.seed(seed)
     samples = [
@@ -92,9 +92,9 @@ def make_batch(seed=0):
                 "global_crops": [torch.randn(3, GLOBAL, GLOBAL) for _ in range(2)],
                 "local_crops": [torch.randn(3, LOCAL, LOCAL) for _ in range(N_LOCAL)],
             },
-            (),
+            () if sources is None else sources[i],
         )
-        for _ in range(BATCH)
+        for i in range(BATCH)
     ]
     grid = GLOBAL // PATCH
     return collate_data_and_cast(
@@ -104,6 +104,7 @@ def make_batch(seed=0):
         dtype=torch.half,
         n_tokens=grid * grid,
         mask_generator=MaskingGenerator((grid, grid), max_num_patches=0.5 * grid * grid),
+        with_sources=sources is not None,
     )
 
 
@@ -150,6 +151,10 @@ def manual_loss(model, data):
     coherence = cfg.proto.coherence_loss_weight * s_bank.coherence_loss(cfg.proto.coherence_margin)
     total = local + global_ + ibot + koleo + coherence
     losses = {}
+    if cfg.proto.subprototype_max_cos is not None:
+        separation = cfg.proto.separation_loss_weight * s_bank.separation_loss(cfg.proto.subprototype_max_cos)
+        losses["separation_loss"] = separation
+        total = total + separation
     if cfg.proto.token_koleo_loss_weight > 0:
         # the first tokens of each image, see first_tokens
         sampled = s_tokens[:, : cfg.proto.token_koleo_tokens_per_image].float()
@@ -176,7 +181,13 @@ def first_tokens(monkeypatch):
 
 @pytest.mark.parametrize(
     "proto",
-    [{}, {"logit_scale": 3.7}, {"token_koleo_loss_weight": 0.5, "token_koleo_tokens_per_image": 3}],
+    [
+        {},
+        {"logit_scale": 3.7},
+        {"token_koleo_loss_weight": 0.5, "token_koleo_tokens_per_image": 3},
+        # random subprototypes are near orthogonal, a negative cap puts most pairs on the hinge
+        {"subprototype_max_cos": -0.05, "separation_loss_weight": 0.5},
+    ],
 )
 def test_forward_backward_matches_manual(proto, first_tokens):
     model = make_model(make_cfg(proto=proto))
@@ -216,8 +227,10 @@ def test_diagnostics_logged():
         "diag_bank_norm",
         "diag_bank_worst_within_dist",
         "diag_bank_within_cos",
+        "diag_bank_closest_within_cos",
         "diag_bank_nearest_other_cos",
     }
+    assert "separation_loss" not in loss_dict  # off by default
     assert all(torch.isfinite(loss_dict[k]) and not loss_dict[k].requires_grad for k in diag)
     assert 1 <= loss_dict["diag_teacher_perplexity"] <= model.cfg.proto.n_prototypes
     assert 0 <= loss_dict["diag_teacher_entropy"] <= math.log(model.cfg.proto.n_prototypes) + 1e-4
@@ -244,6 +257,80 @@ def test_sinkhorn_knopp_centering(monkeypatch):
     model = make_model(make_cfg(train={"centering": "sinkhorn_knopp"}))
     loss_dict = model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
     assert all(torch.isfinite(v) for v in loss_dict.values())
+
+
+def test_collate_sources():
+    data = make_batch(sources=[2, 0, 0, 1])
+    assert torch.equal(data["sources"], torch.tensor([2, 0, 0, 1]))
+    assert "sources" not in make_batch()
+
+
+def test_per_source_sinkhorn_knopp(monkeypatch):
+    # each source's teacher targets are what Sinkhorn-Knopp gives on that source's samples alone
+    model = make_model(make_cfg(train={"centering": "sinkhorn_knopp_per_source"}))
+    sources = [2, 0, 0, 2]
+    data = make_batch(sources=sources)
+    seen = {}
+
+    def teacher_targets(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        seen["out"] = original(*args, **kwargs)
+        return seen["out"]
+
+    original = model.teacher_targets
+    monkeypatch.setattr(model, "teacher_targets", teacher_targets)
+    loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
+    assert all(torch.isfinite(v) for v in loss_dict.values())
+
+    dino_logits, ibot_logits = seen["args"]
+    dino_targets, ibot_targets = seen["out"]
+    global_sources = torch.tensor(sources).repeat(2)  # both global crops, crop-major
+    n_patches = (GLOBAL // PATCH) ** 2
+    masked_sources = global_sources[data["mask_indices_list"] // n_patches]
+    assert torch.equal(seen["kwargs"]["sources"], global_sources)
+    assert torch.equal(seen["kwargs"]["masked_sources"], masked_sources)
+    assert len(masked_sources.unique()) == 2  # both sources have masked patches, so the iBOT check below is real
+    for logits, targets, groups in [
+        (dino_logits, dino_targets.flatten(0, 1), global_sources),
+        (ibot_logits, ibot_targets, masked_sources),
+    ]:
+        for g in groups.unique():
+            alone = model.dino_loss.sinkhorn_knopp_teacher(logits[groups == g], TEACHER_TEMP)
+            torch.testing.assert_close(targets[groups == g], alone)
+        # and not what one Sinkhorn-Knopp over all the samples gives
+        assert not torch.allclose(targets, model.dino_loss.sinkhorn_knopp_teacher(logits, TEACHER_TEMP))
+
+
+def test_per_source_needs_sources():
+    model = make_model(make_cfg(train={"centering": "sinkhorn_knopp_per_source"}))
+    with pytest.raises(ValueError, match="source"):
+        model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
+
+
+def test_cxr_pretrain_target_is_source(monkeypatch):
+    import protossl_rad.datasets.cxr
+    from torch.utils.data import ConcatDataset
+
+    from dinov2.data.datasets.cxr import CXRPretrain
+
+    class Fake(torch.utils.data.Dataset):
+        def __init__(self, n):
+            self.n = n
+
+        def __len__(self):
+            return self.n
+
+        def __getitem__(self, i):
+            return {"image": i}
+
+    def make_pretrain_dataset(dataset_paths, split):
+        return ConcatDataset([Fake(n) for n in (3, 1, 2)][: len(dataset_paths)])
+
+    monkeypatch.setattr(protossl_rad.datasets.cxr, "make_pretrain_dataset", make_pretrain_dataset)
+    dataset = CXRPretrain(a="/a", b="/b", c="/c")
+    assert [dataset[i][1] for i in range(6)] == [0, 0, 0, 1, 2, 2]
+    assert [dataset[i][0] for i in range(6)] == [0, 1, 2, 0, 0, 1]
+    assert CXRPretrain(a="/a", target_transform=lambda _: ())[0][1] == ()
 
 
 def test_bank_is_last_layer_with_weight_decay():
