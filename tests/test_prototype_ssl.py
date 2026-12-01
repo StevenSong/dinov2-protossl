@@ -307,6 +307,46 @@ def test_per_source_needs_sources():
         model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
 
 
+@pytest.mark.parametrize(
+    "centering,start,expected",
+    [
+        ("sinkhorn_knopp", 0, ["sinkhorn_knopp"] * 3),
+        ("sinkhorn_knopp", 5, ["centering", "centering", "sinkhorn_knopp"]),
+        ("sinkhorn_knopp_per_source", 5, ["centering", "centering", "sinkhorn_knopp_per_source"]),
+        ("centering", 5, ["centering"] * 3),
+    ],
+)
+def test_centering_at(centering, start, expected):
+    model = SSLMetaArch(make_cfg(train={"centering": centering, "sinkhorn_knopp_start_iteration": start}))
+    assert [model.centering_at(it) for it in (0, 4, 5)] == expected
+
+
+def test_centering_override(monkeypatch):
+    # before train.sinkhorn_knopp_start_iteration a Sinkhorn-Knopp config trains with softmax centering: no sources
+    # needed, targets are the centered softmax, and the centers keep updating
+    model = make_model(make_cfg(train={"centering": "sinkhorn_knopp_per_source"}))
+    seen = {}
+
+    def teacher_targets(*args, **kwargs):
+        seen["args"], seen["out"] = args, original(*args, **kwargs)
+        return seen["out"]
+
+    original = model.teacher_targets
+    monkeypatch.setattr(model, "teacher_targets", teacher_targets)
+    loss_dict = model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP, centering="centering")
+    assert all(torch.isfinite(v) for v in loss_dict.values())
+    (dino_logits, ibot_logits), (dino_targets, ibot_targets) = seen["args"], seen["out"]
+    # first step: centers are still 0
+    torch.testing.assert_close(dino_targets.flatten(0, 1), F.softmax(dino_logits / TEACHER_TEMP, dim=-1))
+    torch.testing.assert_close(ibot_targets, F.softmax(ibot_logits / TEACHER_TEMP, dim=-1))
+    model.dino_loss.apply_center_update()
+    model.ibot_patch_loss.apply_center_update()
+    assert model.dino_loss.center.abs().sum() > 0 and model.ibot_patch_loss.center.abs().sum() > 0
+    # without the override the config's centering applies, which needs the sources
+    with pytest.raises(ValueError, match="source"):
+        model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
+
+
 def test_cxr_pretrain_target_is_source(monkeypatch):
     import protossl_rad.datasets.cxr
     from torch.utils.data import ConcatDataset

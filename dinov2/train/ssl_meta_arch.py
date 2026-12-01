@@ -188,6 +188,12 @@ class SSLMetaArch(nn.Module):
         else:
             loss.backward()
 
+    def centering_at(self, iteration):
+        """train.centering, or softmax centering before train.sinkhorn_knopp_start_iteration (ProtoSSL)"""
+        if self.cfg.train.centering != "centering" and iteration < self.cfg.train.sinkhorn_knopp_start_iteration:
+            return "centering"
+        return self.cfg.train.centering
+
     @torch.no_grad()
     def teacher_targets(
         self,
@@ -200,16 +206,18 @@ class SSLMetaArch(nn.Module):
         teacher_temp,
         sources=None,
         masked_sources=None,
+        centering=None,
     ):
         """
         centered and sharpened (or Sinkhorn-Knopp) teacher outputs: DINO targets (n_global_crops, B, out_dim) and iBOT
         targets for the masked patches (None if masked_teacher_patch_tokens_after_head is None). sources (rows of
         teacher_cls_tokens_after_head) and masked_sources (masked patches): source dataset ids, for
-        train.centering=sinkhorn_knopp_per_source only
+        train.centering=sinkhorn_knopp_per_source only. centering: overrides train.centering (see centering_at)
         """
+        centering = centering or self.cfg.train.centering
         do_ibot = masked_teacher_patch_tokens_after_head is not None
         masked_teacher_ibot_softmaxed_centered = None
-        if self.cfg.train.centering == "centering":
+        if centering == "centering":
             teacher_dino_softmaxed_centered_list = self.dino_loss.softmax_center_teacher(
                 teacher_cls_tokens_after_head, teacher_temp=teacher_temp
             ).view(n_global_crops, -1, *teacher_cls_tokens_after_head.shape[1:])
@@ -222,7 +230,7 @@ class SSLMetaArch(nn.Module):
                 masked_teacher_ibot_softmaxed_centered = masked_teacher_ibot_softmaxed_centered.squeeze(0)
                 self.ibot_patch_loss.update_center(masked_teacher_patch_tokens_after_head[:n_masked_patches])
 
-        elif self.cfg.train.centering == "sinkhorn_knopp":
+        elif centering == "sinkhorn_knopp":
             teacher_dino_softmaxed_centered_list = self.dino_loss.sinkhorn_knopp_teacher(
                 teacher_cls_tokens_after_head, teacher_temp=teacher_temp
             ).view(n_global_crops, -1, *teacher_cls_tokens_after_head.shape[1:])
@@ -234,7 +242,7 @@ class SSLMetaArch(nn.Module):
                     n_masked_patches_tensor=n_masked_patches_tensor,
                 )
 
-        elif self.cfg.train.centering == "sinkhorn_knopp_per_source":
+        elif centering == "sinkhorn_knopp_per_source":
             # ProtoSSL: each source dataset's samples are balanced over the prototypes on their own, so no prototype
             # can be one source's. only the targets use the sources: the trained model takes none
             if sources is None or (do_ibot and masked_sources is None):
@@ -252,9 +260,9 @@ class SSLMetaArch(nn.Module):
 
         return teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered
 
-    def forward_backward(self, images, teacher_temp):
+    def forward_backward(self, images, teacher_temp, centering=None):
         if self.do_proto:
-            return self.forward_backward_proto(images, teacher_temp)
+            return self.forward_backward_proto(images, teacher_temp, centering=centering)
 
         n_global_crops = 2
         assert n_global_crops == 2
@@ -329,6 +337,7 @@ class SSLMetaArch(nn.Module):
                 n_masked_patches=n_masked_patches,
                 n_masked_patches_tensor=n_masked_patches_tensor,
                 teacher_temp=teacher_temp,
+                centering=centering,
             )
 
         teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered = get_teacher_output()
@@ -450,7 +459,7 @@ class SSLMetaArch(nn.Module):
 
         return loss_dict
 
-    def forward_backward_proto(self, images, teacher_temp):
+    def forward_backward_proto(self, images, teacher_temp, centering=None):
         """
         forward_backward with the prototype head: image-level greedy activations of the CLS-subtracted patch tokens
         take the place of the DINO head outputs on CLS tokens, and activations anchored at each masked patch the place
@@ -516,6 +525,7 @@ class SSLMetaArch(nn.Module):
                 teacher_temp=teacher_temp,
                 sources=global_sources,
                 masked_sources=masked_sources,
+                centering=centering,
             )
             if n_local_crops > 0:
                 gap = teacher_head_out["global"] - teacher_head_out["window"]  # (2B, P)

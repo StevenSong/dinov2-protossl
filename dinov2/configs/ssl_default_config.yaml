@@ -91,6 +91,8 @@ train:
   OFFICIAL_EPOCH_LENGTH: 1250
   cache_dataset: true
   centering: "centering" # or "sinkhorn_knopp", or (ProtoSSL, CXRPretrain only) "sinkhorn_knopp_per_source"
+  # ProtoSSL: with a Sinkhorn-Knopp centering, softmax centering ("centering") before this iteration
+  sinkhorn_knopp_start_iteration: 0
   cell_augmentation: false
   cxr_augmentation: false
 student:

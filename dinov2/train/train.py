@@ -262,7 +262,7 @@ def do_train(cfg, model, resume=False):
         # compute losses
 
         optimizer.zero_grad(set_to_none=True)
-        loss_dict = model.forward_backward(data, teacher_temp=teacher_temp)
+        loss_dict = model.forward_backward(data, teacher_temp=teacher_temp, centering=model.centering_at(iteration))
 
         # clip gradients
 
