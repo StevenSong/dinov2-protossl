@@ -65,6 +65,7 @@ class RexGradientDataset(BaseCXRDataset):
         df = get_rexgradient_metadata(dataset_path)
         # TODO: labels (metadata/*_chexbert_labels.csv, study-level, findings + impression)
         self.labels = None
+        self.label_names = None
         self._setup(
             full_df=df,
             dataset_path=dataset_path,

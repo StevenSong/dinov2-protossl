@@ -58,6 +58,7 @@ class MimicCXRDataset(BaseCXRDataset):
         )
         # TODO: labels (chexpert / negbio / chexbert are per-study)
         self.labels = None
+        self.label_names = None
         self._setup(
             full_df=df,
             dataset_path=dataset_path,

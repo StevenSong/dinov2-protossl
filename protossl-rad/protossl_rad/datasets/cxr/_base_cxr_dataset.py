@@ -22,6 +22,7 @@ class BaseCXRDataset(Dataset, ABC):
     sample_ids: torch.Tensor  # (N,), image
     images: CachedImages  # N 8-bit grayscale images
     labels: torch.Tensor | None  # (N, C), C = n_labels
+    label_names: list[str] | None  # (C,)
     _df: pd.DataFrame  # (N, ...) per-image metadata, row-aligned with the above
 
     @abstractmethod
