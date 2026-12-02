@@ -11,6 +11,8 @@ proto:
   token_koleo_loss_weight: 0.1
   # margin 0 merges each prototype's subprototypes into one; 0.3 stops the pull at pairwise cosine 0.7
   coherence_margin: 0.3
+  # the DINO / iBOT gradients alone slowly merge each prototype's subprototypes; the cap keeps them distinct
+  subprototype_max_cos: 0.9
 dino:
   koleo_loss_weight: 0  # replaced by the prototype KoLeo (proto.koleo_loss_weight)
 train:
@@ -21,6 +23,9 @@ train:
   OFFICIAL_EPOCH_LENGTH: 784  # ceil(501,688 frontal >= 518px training images / 640). RAD-DINO's 0 (auto) is fork-only
   num_workers: 24
   cxr_augmentation: true
+  # softmax centering lets prototypes specialize to one source dataset and leaves most of the bank unused; balancing
+  # each source over the prototypes on its own fixes both, and only the training targets use the source
+  centering: sinkhorn_knopp_per_source
 student:
   arch: vit_base
   patch_size: 14
@@ -32,7 +37,9 @@ student:
   # the released dinov2_vitb14_pretrain.pth (dl.fbaipublicfiles.com/dinov2), pre-pulled to /opt/gpudata/models/dinov2/
   pretrained_weights_sha256: 0b8b82f85de91b424aded121c7e1dcc2b7bc6d0adeea651bf73a13307fad8c73
 teacher:
-  warmup_teacher_temp_epochs: 50
+  # fixed: Sinkhorn-Knopp targets at the DINOv2 temperatures (0.04 -> 0.07) are near uniform and barely train
+  warmup_teacher_temp: 0.01
+  teacher_temp: 0.01
 optim:
   epochs: 100
   warmup_epochs: 5
