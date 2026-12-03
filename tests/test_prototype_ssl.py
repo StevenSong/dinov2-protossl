@@ -363,7 +363,8 @@ def test_cxr_pretrain_target_is_source(monkeypatch):
         def __getitem__(self, i):
             return {"image": i}
 
-    def make_pretrain_dataset(dataset_paths, split):
+    def make_pretrain_dataset(dataset_paths, split, image_manifest):
+        assert image_manifest is None
         return ConcatDataset([Fake(n) for n in (3, 1, 2)][: len(dataset_paths)])
 
     monkeypatch.setattr(protossl_rad.datasets.cxr, "make_pretrain_dataset", make_pretrain_dataset)
@@ -371,6 +372,43 @@ def test_cxr_pretrain_target_is_source(monkeypatch):
     assert [dataset[i][1] for i in range(6)] == [0, 0, 0, 1, 2, 2]
     assert [dataset[i][0] for i in range(6)] == [0, 1, 2, 0, 0, 1]
     assert CXRPretrain(a="/a", target_transform=lambda _: ())[0][1] == ()
+
+
+def test_cxr_pretrain_label_set(monkeypatch, tmp_path):
+    # the label set's images.csv reaches make_pretrain_dataset only with its checksum, through protossl_rad's own
+    # open_label_set (format and provenance checksum)
+    import hashlib
+    import json
+
+    import protossl_rad.datasets.cxr
+    from protossl_rad.datasets.cxr._label_set import LABEL_SET_FORMAT
+    from torch.utils.data import ConcatDataset
+
+    from dinov2.data.datasets.cxr import CXRPretrain
+    from dinov2.data.loaders import _parse_dataset_str
+
+    images = tmp_path / "images.csv"
+    images.write_text("dataset,image_id,study_id,split\na,1,1,train\n")
+    sha = hashlib.sha256(images.read_bytes()).hexdigest()
+    provenance = {"format": LABEL_SET_FORMAT, "files": {"images.csv": sha}, "datasets": {}}
+    (tmp_path / "provenance.json").write_text(json.dumps(provenance))
+    calls = []
+
+    def make_pretrain_dataset(dataset_paths, split, image_manifest):
+        calls.append((dataset_paths, split, image_manifest))
+        return ConcatDataset([torch.utils.data.TensorDataset(torch.zeros(1))])
+
+    monkeypatch.setattr(protossl_rad.datasets.cxr, "make_pretrain_dataset", make_pretrain_dataset)
+    dataset_str = f"CXRPretrain:split=train:a=/a:label_set={tmp_path}:label_set_images_sha256={sha}"
+    class_, kwargs = _parse_dataset_str(dataset_str)
+    class_(**kwargs)
+    assert calls == [({"a": "/a"}, "train", str(images))]
+    with pytest.raises(ValueError, match="sha256"):
+        CXRPretrain(a="/a", label_set=str(tmp_path), label_set_images_sha256="0" * 64)
+    with pytest.raises(ValueError, match="together"):
+        CXRPretrain(a="/a", label_set=str(tmp_path))
+    with pytest.raises(ValueError, match="together"):
+        CXRPretrain(a="/a", label_set_images_sha256=sha)
 
 
 def test_bank_is_last_layer_with_weight_decay():

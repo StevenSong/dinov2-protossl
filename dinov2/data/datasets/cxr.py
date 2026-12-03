@@ -17,20 +17,31 @@ class CXRPretrain(Dataset):
     where names are from protossl_rad.datasets.cxr.PRETRAIN_DATASETS. Uses the pretraining defaults of
     make_pretrain_dataset (frontal views only, source short edge >= 518px). The cache is under PROTOSSL_RAD_CACHE_DIR.
     The target is the index of the image's source dataset in the order given.
+
+    label_set=<full path>:label_set_images_sha256=<sha256> keeps exactly the images of a protossl_rad label set
+    (protossl-rad docs/label-sets.md), so this run sees the same images as a SupProto run on that label set. The
+    checksum is of its images.csv and is checked. Only the images are used, not the labels.
     """
 
     def __init__(
         self,
         *,
         split: str = "train",
+        label_set: Optional[str] = None,
+        label_set_images_sha256: Optional[str] = None,
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
         **dataset_paths: str,
     ) -> None:
         # imported here so dinov2 doesn't require protossl_rad unless CXR data is used
-        from protossl_rad.datasets.cxr import make_pretrain_dataset
+        from protossl_rad.datasets.cxr import make_pretrain_dataset, open_label_set
 
-        self.dataset = make_pretrain_dataset(dataset_paths=dataset_paths, split=split)
+        if (label_set is None) != (label_set_images_sha256 is None):
+            raise ValueError("give label_set and label_set_images_sha256 together")
+        image_manifest = None
+        if label_set is not None:
+            image_manifest = open_label_set(label_set, images_sha256=label_set_images_sha256).image_manifest
+        self.dataset = make_pretrain_dataset(dataset_paths=dataset_paths, split=split, image_manifest=image_manifest)
         self.transform = transform
         self.target_transform = target_transform
 
