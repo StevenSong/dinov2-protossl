@@ -4,6 +4,7 @@
 # found in the LICENSE file in the root directory of this source tree.
 
 import bisect
+import hashlib
 from typing import Callable, Optional
 
 from torch.utils.data import Dataset
@@ -18,29 +19,31 @@ class CXRPretrain(Dataset):
     make_pretrain_dataset (frontal views only, source short edge >= 518px). The cache is under PROTOSSL_RAD_CACHE_DIR.
     The target is the index of the image's source dataset in the order given.
 
-    label_set=<full path>:label_set_images_sha256=<sha256> keeps exactly the images of a protossl_rad label set
-    (protossl-rad docs/label-sets.md), so this run sees the same images as a SupProto run on that label set. The
-    checksum is of its images.csv and is checked. Only the images are used, not the labels.
+    image_manifest=<full path>:image_manifest_sha256=<sha256> keeps exactly the images of a protossl_rad image
+    manifest, e.g. a label set's images.csv (protossl-rad docs/label-sets.md), so this run sees the same images as a
+    SupProto run on that label set. The file's checksum is checked.
     """
 
     def __init__(
         self,
         *,
         split: str = "train",
-        label_set: Optional[str] = None,
-        label_set_images_sha256: Optional[str] = None,
+        image_manifest: Optional[str] = None,
+        image_manifest_sha256: Optional[str] = None,
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
         **dataset_paths: str,
     ) -> None:
         # imported here so dinov2 doesn't require protossl_rad unless CXR data is used
-        from protossl_rad.datasets.cxr import make_pretrain_dataset, open_label_set
+        from protossl_rad.datasets.cxr import make_pretrain_dataset
 
-        if (label_set is None) != (label_set_images_sha256 is None):
-            raise ValueError("give label_set and label_set_images_sha256 together")
-        image_manifest = None
-        if label_set is not None:
-            image_manifest = open_label_set(label_set, images_sha256=label_set_images_sha256).image_manifest
+        if (image_manifest is None) != (image_manifest_sha256 is None):
+            raise ValueError("give image_manifest and image_manifest_sha256 together")
+        if image_manifest is not None:
+            with open(image_manifest, "rb") as f:
+                actual = hashlib.sha256(f.read()).hexdigest()
+            if actual != image_manifest_sha256:
+                raise ValueError(f"{image_manifest} has sha256 {actual}, expected {image_manifest_sha256}")
         self.dataset = make_pretrain_dataset(dataset_paths=dataset_paths, split=split, image_manifest=image_manifest)
         self.transform = transform
         self.target_transform = target_transform

@@ -374,14 +374,11 @@ def test_cxr_pretrain_target_is_source(monkeypatch):
     assert CXRPretrain(a="/a", target_transform=lambda _: ())[0][1] == ()
 
 
-def test_cxr_pretrain_label_set(monkeypatch, tmp_path):
-    # the label set's images.csv reaches make_pretrain_dataset only with its checksum, through protossl_rad's own
-    # open_label_set (format and provenance checksum)
+def test_cxr_pretrain_image_manifest(monkeypatch, tmp_path):
+    # the manifest reaches make_pretrain_dataset only with its checksum
     import hashlib
-    import json
 
     import protossl_rad.datasets.cxr
-    from protossl_rad.datasets.cxr._label_set import LABEL_SET_FORMAT
     from torch.utils.data import ConcatDataset
 
     from dinov2.data.datasets.cxr import CXRPretrain
@@ -390,8 +387,6 @@ def test_cxr_pretrain_label_set(monkeypatch, tmp_path):
     images = tmp_path / "images.csv"
     images.write_text("dataset,image_id,study_id,split\na,1,1,train\n")
     sha = hashlib.sha256(images.read_bytes()).hexdigest()
-    provenance = {"format": LABEL_SET_FORMAT, "files": {"images.csv": sha}, "datasets": {}}
-    (tmp_path / "provenance.json").write_text(json.dumps(provenance))
     calls = []
 
     def make_pretrain_dataset(dataset_paths, split, image_manifest):
@@ -399,16 +394,16 @@ def test_cxr_pretrain_label_set(monkeypatch, tmp_path):
         return ConcatDataset([torch.utils.data.TensorDataset(torch.zeros(1))])
 
     monkeypatch.setattr(protossl_rad.datasets.cxr, "make_pretrain_dataset", make_pretrain_dataset)
-    dataset_str = f"CXRPretrain:split=train:a=/a:label_set={tmp_path}:label_set_images_sha256={sha}"
+    dataset_str = f"CXRPretrain:split=train:a=/a:image_manifest={images}:image_manifest_sha256={sha}"
     class_, kwargs = _parse_dataset_str(dataset_str)
     class_(**kwargs)
     assert calls == [({"a": "/a"}, "train", str(images))]
     with pytest.raises(ValueError, match="sha256"):
-        CXRPretrain(a="/a", label_set=str(tmp_path), label_set_images_sha256="0" * 64)
+        CXRPretrain(a="/a", image_manifest=str(images), image_manifest_sha256="0" * 64)
     with pytest.raises(ValueError, match="together"):
-        CXRPretrain(a="/a", label_set=str(tmp_path))
+        CXRPretrain(a="/a", image_manifest=str(images))
     with pytest.raises(ValueError, match="together"):
-        CXRPretrain(a="/a", label_set_images_sha256=sha)
+        CXRPretrain(a="/a", image_manifest_sha256=sha)
 
 
 def test_bank_is_last_layer_with_weight_decay():

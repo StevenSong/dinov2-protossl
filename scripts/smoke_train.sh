@@ -4,7 +4,7 @@
 # In the dev container, on a slurm/dev-gpu.sh lease:
 #
 #   slurm/with-gpu.sh scripts/smoke_train.sh <new output dir> \
-#     train.dataset_path=CXRPretrain:split=train:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root>:label_set=<path>:label_set_images_sha256=<sha256> \
+#     train.dataset_path=CXRPretrain:split=train:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root>:image_manifest=<path>:image_manifest_sha256=<sha256> \
 #     student.pretrained_weights=/opt/gpudata/models/dinov2/dinov2_vitb14_pretrain.pth [key=value ...]
 #
 # 3 epochs of 10 iterations: lr warmup and the frozen bank (optim.freeze_last_layer_epochs) in the first, a teacher
