@@ -17,14 +17,17 @@ proto:
   subprototype_max_cos: 0.9
 dino:
   koleo_loss_weight: 0  # replaced by the prototype KoLeo (proto.koleo_loss_weight)
+# schedule (train.OFFICIAL_EPOCH_LENGTH, optim.epochs, evaluation.eval_period_iterations): 1 node x 4 GPUs x 80 = a
+# global batch of 320, to limit the GPU footprint, for 50 epochs (as full run 31391, which on all 501,688 images ran
+# OFFICIAL_EPOCH_LENGTH 1568 every 3,920 iterations). 50 x 1535 x 320 = 24.56M images seen. RAD-DINO: 40 per GPU on
+# 16 GPUs = 640 for 100 epochs; their lr follows from the batch through optim.scaling_rule. on another GPU count,
+# change all three keys together
 train:
-  # RAD-DINO: 40 per GPU on 16 GPUs. 80 x 8 GPUs (4 nodes x 1 rail pair) keeps their global batch of 640, and so
-  # their lr through optim.scaling_rule. change OFFICIAL_EPOCH_LENGTH with the global batch
   batch_size_per_gpu: 80
   dataset_path: REQUIRED_ON_COMMAND_LINE  # (OmegaConf ??? would silently keep the default when merged)
-  # ceil(491,056 mcr-v1 training images / 640); 784 for all 501,688 frontal >= 518px images without a manifest.
+  # ceil(491,056 mcr-v1 training images / 320); 1568 for all 501,688 frontal >= 518px images without a manifest.
   # RAD-DINO's 0 (auto) is fork-only
-  OFFICIAL_EPOCH_LENGTH: 768
+  OFFICIAL_EPOCH_LENGTH: 1535
   num_workers: 24
   cxr_augmentation: true
   # softmax centering lets prototypes specialize to one source dataset and leaves most of the bank unused; balancing
@@ -45,7 +48,7 @@ teacher:
   warmup_teacher_temp: 0.01
   teacher_temp: 0.01
 optim:
-  epochs: 100
+  epochs: 50
   warmup_epochs: 5
   base_lr: 1.0e-03
 crops:
@@ -59,5 +62,6 @@ crops:
   - 0.20
   - 0.50
 evaluation:
-  # here this only saves a teacher checkpoint (RAD-DINO's 300 ran their linear probe), so every 5 epochs
-  eval_period_iterations: 3920
+  # here this only saves a teacher checkpoint (RAD-DINO's 300 ran their linear probe). every 2 epochs; it must divide
+  # OFFICIAL_EPOCH_LENGTH x epochs, since nothing is saved at the end and slurm/train.sh exports the last checkpoint
+  eval_period_iterations: 3070

@@ -2,13 +2,13 @@
 # Pretrain with dinov2/train/train.py, one srun task per GPU of the job. Run it through
 # slurm/submit.sh:
 #
-#   8 GPUs x 80 = the config's global batch of 640, preferably on 4 nodes on one rail:
-#     slurm/submit.sh -N4 --ntasks-per-node=2 --gres=gpu:h200_rail0:2 -- slurm/train.sh \
+#   1 whole node, 4 GPUs x 80 = the config's global batch of 320:
+#     slurm/submit.sh -N1 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh \
 #       --config-file dinov2/configs/train/vitb14_cxr.yaml <key=value overrides...>
+#   8 GPUs, preferably on 4 nodes on one rail:
+#     slurm/submit.sh -N4 --ntasks-per-node=2 --gres=gpu:h200_rail0:2 -- slurm/train.sh ...
 #   or on 2 whole nodes (both rails, see below):
 #     slurm/submit.sh -N2 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh ...
-#   or 1 whole node (4 GPUs):
-#     slurm/submit.sh -N1 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh ...
 #
 # The rails aren't routed to each other, and NCCL rings that cross between nodes from one
 # rail to the other hang. On one rail (pick it by hand: scontrol show node -> GresUsed), NCCL
@@ -17,8 +17,8 @@
 # needs NCCL >= 2.30.7 (pinned in pyproject.toml), older NCCL still builds cross-rail rings
 # (NVIDIA/nccl#2345). A hung collective aborts
 # the job after torch's NCCL timeout (10 min). Single-node jobs need no network.
-# Global batch = GPUs x train.batch_size_per_gpu; the config's OFFICIAL_EPOCH_LENGTH and lr
-# assume 640, so override them with fewer GPUs.
+# Global batch = GPUs x train.batch_size_per_gpu; the config's schedule assumes 320, so override
+# it with other GPU counts (see the config).
 #
 # output_dir is node-local, ~/protossl-dino-run/train/<job-id>/ on every node (FSDP checkpoints
 # are rank-sharded). When training ends, rank 0's node publishes config, metrics and the last
