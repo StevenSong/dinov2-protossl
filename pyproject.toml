@@ -50,7 +50,8 @@ override-dependencies = ["nvidia-nccl-cu12==2.30.7"]
 torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
 xformers = { index = "pytorch-cu128" }
-protossl-rad = { path = "protossl-rad", editable = true }
+# pinned commit; nodes fetch it over public HTTPS. change the package there, then bump rev and `uv lock` here
+protossl-rad = { git = "https://github.com/StevenSong/protossl-rad", rev = "5725e2792639c4b2094d9d673f3648728f4c02f8" }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
@@ -67,7 +68,7 @@ include = ["dinov2*"]
 "*" = ["*.yaml"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "protossl-rad/tests"]
+testpaths = ["tests"]
 
 [tool.black]
 line-length = 120

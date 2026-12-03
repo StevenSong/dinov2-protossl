@@ -100,7 +100,7 @@ requires-dist = [
     { name = "omegaconf" },
     { name = "pandas" },
     { name = "pillow" },
-    { name = "protossl-rad", extras = ["dicom"], editable = "protossl-rad" },
+    { name = "protossl-rad", extras = ["dicom"], git = "https://github.com/StevenSong/protossl-rad?rev=5725e2792639c4b2094d9d673f3648728f4c02f8" },
     { name = "pyarrow" },
     { name = "safetensors" },
     { name = "setuptools", specifier = "<81" },
@@ -514,12 +514,13 @@ wheels = [
 [[package]]
 name = "protossl-rad"
 version = "0.1.0"
-source = { editable = "protossl-rad" }
+source = { git = "https://github.com/StevenSong/protossl-rad?rev=5725e2792639c4b2094d9d673f3648728f4c02f8#5725e2792639c4b2094d9d673f3648728f4c02f8" }
 dependencies = [
     { name = "numpy" },
     { name = "pandas" },
     { name = "pillow" },
     { name = "torch" },
+    { name = "torchvision" },
     { name = "tqdm" },
 ]
 
@@ -529,20 +530,6 @@ dicom = [
     { name = "pylibjpeg" },
     { name = "pylibjpeg-openjpeg" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "numpy" },
-    { name = "pandas" },
-    { name = "pillow" },
-    { name = "pydicom", marker = "extra == 'dicom'" },
-    { name = "pylibjpeg", marker = "extra == 'dicom'" },
-    { name = "pylibjpeg-openjpeg", marker = "extra == 'dicom'" },
-    { name = "pytest", marker = "extra == 'test'" },
-    { name = "torch" },
-    { name = "tqdm" },
-]
-provides-extras = ["dicom", "test"]
 
 [[package]]
 name = "pyarrow"
