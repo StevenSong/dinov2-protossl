@@ -5,12 +5,14 @@ from torch.utils.data import ConcatDataset
 
 from ...defines import SPLIT_T, VIEW_T
 from ._base_cxr_dataset import BaseCXRDataset
+from ._chexpert_dataset import ChexpertDataset
 from ._chexpertplus_dataset import ChexpertPlusDataset
 from ._cxr_image_io import read_cxr_image, to_uint8_gray
 from ._mimic_cxr_dataset import MimicCXRDataset
 from ._rexgradient_dataset import RexGradientDataset
 
 DATASETS: dict[str, Type[BaseCXRDataset]] = {
+    "chexpert": ChexpertDataset,
     "chexpertplus": ChexpertPlusDataset,
     "mimic-cxr": MimicCXRDataset,
     "rexgradient": RexGradientDataset,
