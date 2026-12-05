@@ -16,7 +16,7 @@
     "source=${localEnv:HOME}/.cache/uv,target=${localEnv:HOME}/.cache/uv,type=bind,consistency=cached",
     "source=${localEnv:HOME}/protossl-dino-run,target=${localEnv:HOME}/protossl-dino-run,type=bind,consistency=cached,readonly",
     "source=/shared/gpudata/songs1/protossl-dino-shared,target=/shared/gpudata/songs1/protossl-dino-shared,type=bind,consistency=cached,readonly",
-    "source=/shared/gpudata/songs1/protossl-rad-shared/label-sets,target=/shared/gpudata/songs1/protossl-rad-shared/label-sets,type=bind,consistency=cached,readonly",
+    "source=/shared/gpudata/songs1/protossl-rad-shared,target=/shared/gpudata/songs1/protossl-rad-shared,type=bind,consistency=cached,readonly",
     "source=${localEnv:HOME}/.cache/protossl-rad,target=${localEnv:HOME}/.cache/protossl-rad,type=bind,consistency=cached,readonly",
     "source=/opt/gpudata/models,target=/opt/gpudata/models,type=bind,consistency=cached,readonly",
     "source=/opt/gpudata/cxr,target=/opt/gpudata/cxr,type=bind,consistency=cached,readonly"
