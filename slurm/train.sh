@@ -21,9 +21,10 @@
 # it with other GPU counts (see the config).
 #
 # output_dir is node-local, ~/protossl-dino-run/train/<job-id>/ on every node (FSDP checkpoints
-# are rank-sharded). When training ends, rank 0's node publishes config, metrics and the last
-# teacher checkpoint to PROTOSSL_DINO_SHARED_ROOT/train/<job-id>/, then exports that checkpoint,
-# checks the export against it (dinov2/train/check_export.py) and publishes it too.
+# are rank-sharded). When training ends, rank 0's node publishes config, metrics, the data
+# record and the last teacher checkpoint to PROTOSSL_DINO_SHARED_ROOT/train/<job-id>/, then
+# exports that checkpoint, checks the export against it (dinov2/train/check_export.py) and
+# publishes it too.
 set -euo pipefail
 
 [[ -n ${SLURM_JOB_ID:-} && -n ${PROTOSSL_DINO_COMMIT:-} ]] ||
@@ -126,11 +127,13 @@ publish() { # src, name: one copy, visible only once complete
 # The run's results first, so a failed export or check doesn't hold them back.
 publish "$out/config.yaml" config.yaml
 publish "$out/training_metrics.json" training_metrics.json
+publish "$out/data_manifest.json" data_manifest.json
 publish "$last/teacher_checkpoint.pth" "teacher_checkpoint_$iter.pth"
 
 export_file=$out/protossl_export_$iter.pth
 [[ -e $export_file ]] || python dinov2/train/export_protossl.py \
-  --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --output "$export_file"
+  --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" \
+  --data-record "$out/data_manifest.json" --output "$export_file"
 # On the batch step's GPU: the export (protossl_rad) gives the teacher's outputs (dinov2).
 python dinov2/train/check_export.py \
   --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --export "$export_file"

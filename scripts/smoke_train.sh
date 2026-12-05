@@ -4,7 +4,7 @@
 # In the dev container, on a slurm/dev-gpu.sh lease:
 #
 #   slurm/with-gpu.sh scripts/smoke_train.sh <new output dir> \
-#     train.dataset_path=CXRPretrain:split=train:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root>:image_manifest=<path>:image_manifest_sha256=<sha256> \
+#     train.dataset_path=CXRPretrain:split=train:data_manifest=<dir>:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root> \
 #     student.pretrained_weights=/opt/gpudata/models/dinov2/dinov2_vitb14_pretrain.pth [key=value ...]
 #
 # 3 epochs of 10 iterations: lr warmup and the frozen bank (optim.freeze_last_layer_epochs) in the first, a teacher
@@ -44,7 +44,8 @@ last=$(find "$out/eval" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
 [[ -n $last ]] || { echo "no teacher checkpoint under $out/eval" >&2; exit 1; }
 export_file=$out/protossl_export_${last##*/}.pth
 python dinov2/train/export_protossl.py \
-  --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --output "$export_file"
+  --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" \
+  --data-record "$out/data_manifest.json" --output "$export_file"
 python dinov2/train/check_export.py \
   --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --export "$export_file"
 

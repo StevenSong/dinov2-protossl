@@ -347,65 +347,6 @@ def test_centering_override(monkeypatch):
         model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
 
 
-def test_cxr_pretrain_target_is_source(monkeypatch):
-    import protossl_rad.datasets.cxr
-    from torch.utils.data import ConcatDataset
-
-    from dinov2.data.datasets.cxr import CXRPretrain
-
-    class Fake(torch.utils.data.Dataset):
-        def __init__(self, n):
-            self.n = n
-
-        def __len__(self):
-            return self.n
-
-        def __getitem__(self, i):
-            return {"image": i}
-
-    def make_pretrain_dataset(dataset_paths, split, image_manifest):
-        assert image_manifest is None
-        return ConcatDataset([Fake(n) for n in (3, 1, 2)][: len(dataset_paths)])
-
-    monkeypatch.setattr(protossl_rad.datasets.cxr, "make_pretrain_dataset", make_pretrain_dataset)
-    dataset = CXRPretrain(a="/a", b="/b", c="/c")
-    assert [dataset[i][1] for i in range(6)] == [0, 0, 0, 1, 2, 2]
-    assert [dataset[i][0] for i in range(6)] == [0, 1, 2, 0, 0, 1]
-    assert CXRPretrain(a="/a", target_transform=lambda _: ())[0][1] == ()
-
-
-def test_cxr_pretrain_image_manifest(monkeypatch, tmp_path):
-    # the manifest reaches make_pretrain_dataset only with its checksum
-    import hashlib
-
-    import protossl_rad.datasets.cxr
-    from torch.utils.data import ConcatDataset
-
-    from dinov2.data.datasets.cxr import CXRPretrain
-    from dinov2.data.loaders import _parse_dataset_str
-
-    images = tmp_path / "images.csv"
-    images.write_text("dataset,image_id,study_id,split\na,1,1,train\n")
-    sha = hashlib.sha256(images.read_bytes()).hexdigest()
-    calls = []
-
-    def make_pretrain_dataset(dataset_paths, split, image_manifest):
-        calls.append((dataset_paths, split, image_manifest))
-        return ConcatDataset([torch.utils.data.TensorDataset(torch.zeros(1))])
-
-    monkeypatch.setattr(protossl_rad.datasets.cxr, "make_pretrain_dataset", make_pretrain_dataset)
-    dataset_str = f"CXRPretrain:split=train:a=/a:image_manifest={images}:image_manifest_sha256={sha}"
-    class_, kwargs = _parse_dataset_str(dataset_str)
-    class_(**kwargs)
-    assert calls == [({"a": "/a"}, "train", str(images))]
-    with pytest.raises(ValueError, match="sha256"):
-        CXRPretrain(a="/a", image_manifest=str(images), image_manifest_sha256="0" * 64)
-    with pytest.raises(ValueError, match="together"):
-        CXRPretrain(a="/a", image_manifest=str(images))
-    with pytest.raises(ValueError, match="together"):
-        CXRPretrain(a="/a", image_manifest_sha256=sha)
-
-
 def test_bank_is_last_layer_with_weight_decay():
     model = make_model(make_cfg())
     head = model.student.dino_head

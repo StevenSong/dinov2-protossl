@@ -4,6 +4,7 @@
 # found in the LICENSE file in the root directory of this source tree.
 
 import argparse
+import json
 import logging
 import math
 import os
@@ -25,6 +26,8 @@ from dinov2.train.ssl_meta_arch import SSLMetaArch
 
 torch.backends.cuda.matmul.allow_tf32 = True  # PyTorch 1.12 sets this to False by default
 logger = logging.getLogger("dinov2")
+# what the run read, from a dataset that has a data_record (CXRPretrain); the export copies it into its meta
+DATA_RECORD_FILE = "data_manifest.json"
 
 
 def get_args_parser(add_help: bool = True):
@@ -131,6 +134,23 @@ def do_test(cfg, model, iteration):
         torch.save({"teacher": new_state_dict}, teacher_ckp_path)
 
 
+def record_data(cfg, dataset):
+    record = getattr(dataset, "data_record", None)
+    if record is None or not distributed.is_main_process():
+        return
+    path = os.path.join(cfg.train.output_dir, DATA_RECORD_FILE)
+    if os.path.exists(path):
+        # a resumed run must train on the data it started on
+        with open(path) as f:
+            recorded = json.load(f)
+        if recorded != record:
+            raise ValueError(f"{path} records {recorded}, this run reads {record}")
+        return
+    with open(path, "w") as f:
+        json.dump(record, f, indent=2)
+    logger.info(f"data: {record}")
+
+
 def do_train(cfg, model, resume=False):
     model.train()
     inputs_dtype = torch.half
@@ -216,6 +236,7 @@ def do_train(cfg, model, resume=False):
         transform=data_transform,
         target_transform=None if per_source else lambda _: (),
     )
+    record_data(cfg, dataset)
     # sampler_type = SamplerType.INFINITE
     sampler_type = SamplerType.SHARDED_INFINITE
     data_loader = make_data_loader(

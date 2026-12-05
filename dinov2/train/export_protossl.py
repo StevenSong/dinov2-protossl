@@ -1,9 +1,11 @@
 # export a ProtoSSL teacher (ViT + prototype bank) for downstream use without dinov2, see protossl_rad.models:
 #   python -m dinov2.train.export_protossl --config-file <output_dir>/config.yaml \
-#       --checkpoint <output_dir>/eval/<iteration>/teacher_checkpoint.pth --output <export>.pth
+#       --checkpoint <output_dir>/eval/<iteration>/teacher_checkpoint.pth \
+#       [--data-record <output_dir>/data_manifest.json] --output <export>.pth
 # the student is not exported, it is only kept in the training checkpoints
 
 import argparse
+import json
 import os
 
 import torch
@@ -79,6 +81,10 @@ def get_args_parser():
     parser = argparse.ArgumentParser("Export a ProtoSSL teacher (ViT + prototype bank)")
     parser.add_argument("--config-file", required=True, help="config.yaml written to the training output_dir")
     parser.add_argument("--checkpoint", required=True, help="teacher_checkpoint.pth written by train.do_test")
+    parser.add_argument(
+        "--data-record",
+        help="data_manifest.json written to the training output_dir (CXRPretrain runs): its keys go into the meta",
+    )
     parser.add_argument("--output", required=True, help="export path, must not exist")
     return parser
 
@@ -90,6 +96,9 @@ def main(args):
     cfg = OmegaConf.merge(OmegaConf.create(dinov2_default_config), OmegaConf.load(args.config_file))
     teacher = torch.load(args.checkpoint, map_location="cpu", weights_only=True)["teacher"]
     meta = {"checkpoint": os.path.abspath(args.checkpoint), "config_file": os.path.abspath(args.config_file)}
+    if args.data_record is not None:
+        with open(args.data_record) as f:
+            meta.update(json.load(f))
     export = export_protossl(cfg, teacher, meta=meta)
     torch.save(export, args.output)
     print(f"Exported {args.checkpoint} to {args.output}")

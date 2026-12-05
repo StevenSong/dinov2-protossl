@@ -1,7 +1,7 @@
 # ProtoSSL on chest X-rays: RAD-DINO's vitb14_cxr.yaml (microsoft/rad-dino) translated to this repo's keys, with the
 # prototype head. required on the command line (the placeholder fails loudly if not overridden):
-#   train.dataset_path=CXRPretrain:split=train:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root>:image_manifest=<path>:image_manifest_sha256=<sha256>
-#     a label set's images.csv (protossl-rad docs/label-sets.md, e.g. protossl-rad-shared/label-sets/mcr-v1/images.csv)
+#   train.dataset_path=CXRPretrain:split=train:data_manifest=<dir>:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root>
+#     a pretrain data manifest (protossl-rad docs/data-manifests.md, e.g. protossl-rad-shared/data-manifests/mcr-v2)
 #     fixes the images to those SupProto MCR trains on (images of studies with report labels)
 #   student.pretrained_weights=<path to dinov2_vitb14_pretrain.pth>  (RAD-DINO's `pretrained: true`, ignored here)
 proto:
@@ -25,8 +25,7 @@ dino:
 train:
   batch_size_per_gpu: 80
   dataset_path: REQUIRED_ON_COMMAND_LINE  # (OmegaConf ??? would silently keep the default when merged)
-  # ceil(491,056 mcr-v1 training images / 320); 1568 for all 501,688 frontal >= 518px images without a manifest.
-  # RAD-DINO's 0 (auto) is fork-only
+  # ceil(491,056 mcr-v2 training images / 320). RAD-DINO's 0 (auto) is fork-only
   OFFICIAL_EPOCH_LENGTH: 1535
   num_workers: 24
   cxr_augmentation: true

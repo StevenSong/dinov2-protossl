@@ -4,7 +4,6 @@
 # found in the LICENSE file in the root directory of this source tree.
 
 import bisect
-import hashlib
 from typing import Callable, Optional
 
 from torch.utils.data import Dataset
@@ -12,39 +11,40 @@ from torch.utils.data import Dataset
 
 class CXRPretrain(Dataset):
     """
-    Union of the chest X-ray pretraining datasets from the protossl_rad package. Each source dataset is
-    given as a <dataset name>=<full path to dataset root> token, and exactly those datasets are used, e.g.
-        CXRPretrain:split=train:mimic-cxr=/path/to/mimic-cxr:chexpertplus=/path/to/chexpertplus
-    where names are from protossl_rad.datasets.cxr.PRETRAIN_DATASETS. Uses the pretraining defaults of
-    make_pretrain_dataset (frontal views only, source short edge >= 518px). The cache is under PROTOSSL_RAD_CACHE_DIR.
-    The target is the index of the image's source dataset in the order given.
+    The images of one split of a protossl_rad pretrain data manifest (protossl-rad docs/data-manifests.md), the same
+    images SupProto MCR trains on, without labels:
+        CXRPretrain:split=train:data_manifest=<full path to the manifest dir>:mimic-cxr=/path/to/mimic-cxr:...
+    with one <dataset name>=<full path to dataset root> token for each dataset the manifest lists. The cache is under
+    PROTOSSL_RAD_CACHE_DIR. The target is the index of the image's source dataset in the order given.
 
-    image_manifest=<full path>:image_manifest_sha256=<sha256> keeps exactly the images of a protossl_rad image
-    manifest, e.g. a label set's images.csv (protossl-rad docs/label-sets.md), so this run sees the same images as a
-    SupProto run on that label set. The file's checksum is checked.
+    data_record is what a run records of its data (protossl_rad trainer's key names): the manifest, the sha256 of its
+    provenance.json, its image set sha256 and the dataset roots.
     """
 
     def __init__(
         self,
         *,
+        data_manifest: str,
         split: str = "train",
-        image_manifest: Optional[str] = None,
-        image_manifest_sha256: Optional[str] = None,
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
         **dataset_paths: str,
     ) -> None:
         # imported here so dinov2 doesn't require protossl_rad unless CXR data is used
-        from protossl_rad.datasets.cxr import make_pretrain_dataset
+        from protossl_rad.datasets.cxr import make_manifest_dataset, open_data_manifest
 
-        if (image_manifest is None) != (image_manifest_sha256 is None):
-            raise ValueError("give image_manifest and image_manifest_sha256 together")
-        if image_manifest is not None:
-            with open(image_manifest, "rb") as f:
-                actual = hashlib.sha256(f.read()).hexdigest()
-            if actual != image_manifest_sha256:
-                raise ValueError(f"{image_manifest} has sha256 {actual}, expected {image_manifest_sha256}")
-        self.dataset = make_pretrain_dataset(dataset_paths=dataset_paths, split=split, image_manifest=image_manifest)
+        manifest = open_data_manifest(data_manifest)
+        # downstream manifests hold evaluation datasets, which pretraining must never see
+        if manifest.role != "pretrain":
+            raise ValueError(f"{data_manifest} is a {manifest.role} data manifest, pretraining needs a pretrain one")
+        # no label_set: pretraining reads no label files
+        self.dataset = make_manifest_dataset(manifest, dataset_paths=dataset_paths, split=split)
+        self.data_record = {
+            "data_manifest": manifest.root,
+            "data_manifest_sha256": manifest.sha256,
+            "image_set_sha256": manifest.image_set_sha256,
+            "datasets": dict(dataset_paths),
+        }
         self.transform = transform
         self.target_transform = target_transform
 

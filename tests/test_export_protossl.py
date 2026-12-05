@@ -2,6 +2,8 @@
 # run from the repo root:
 #   python -m pytest tests
 # the teacher is a plain module here, not FSDP-wrapped as in train.do_test
+import json
+
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -80,8 +82,12 @@ def test_export_roundtrip(tmp_path):
     checkpoint, config_file, output = tmp_path / "teacher_checkpoint.pth", tmp_path / "config.yaml", tmp_path / "out.pth"
     torch.save({"teacher": teacher.state_dict()}, checkpoint)
     OmegaConf.save(cfg, config_file)
+    # as train.record_data writes it
+    record = {"data_manifest": "/m", "data_manifest_sha256": "a" * 64, "image_set_sha256": "b" * 64, "datasets": {}}
+    data_record = tmp_path / "data_manifest.json"
+    data_record.write_text(json.dumps(record))
     args = ["--config-file", str(config_file), "--checkpoint", str(checkpoint), "--output", str(output)]
-    main(get_args_parser().parse_args(args))
+    main(get_args_parser().parse_args(args + ["--data-record", str(data_record)]))
 
     vit, bank, info = load_pretrained(str(output), chunk_size=3)
     vit.eval()
@@ -102,6 +108,7 @@ def test_export_roundtrip(tmp_path):
     assert info["prototype_bank"] == {"n_prototypes": 8, "n_subprototypes": 4, "radius": 1}
     assert info["preprocessing"] == {"image_size": GLOBAL, "mean": list(RAD_DINO_MEAN), "std": list(RAD_DINO_STD)}
     assert info["meta"]["checkpoint"] == str(checkpoint)
+    assert {k: info["meta"][k] for k in record} == record
     assert OmegaConf.create(info["meta"]["train_config"]) == cfg
 
     with pytest.raises(FileExistsError):
