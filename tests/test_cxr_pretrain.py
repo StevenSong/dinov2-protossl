@@ -89,6 +89,7 @@ def test_images_of_the_split_target_is_source(manifest):
         "data_manifest_sha256": sha256,
         "image_set_sha256": open_data_manifest(root).image_set_sha256,
         "datasets": paths,
+        "label_set": None,
     }
     assert len(CXRPretrain(split="val", data_manifest=root, **paths)) == 1
     assert CXRPretrain(data_manifest=root, target_transform=lambda _: (), **paths)[0][1] == ()

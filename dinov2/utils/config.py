@@ -18,11 +18,14 @@ from dinov2.configs import dinov2_default_config
 logger = logging.getLogger("dinov2")
 
 
-def apply_scaling_rules_to_cfg(cfg):  # to fix
+def apply_scaling_rules_to_cfg(cfg, world_size=None):  # to fix
+    # world_size: the run's process count, for resolving a run's config before it starts (dinov2.train.stage_run)
+    if world_size is None:
+        world_size = distributed.get_global_size()
     if cfg.optim.scaling_rule == "sqrt_wrt_1024":
         base_lr = cfg.optim.base_lr
         cfg.optim.lr = base_lr
-        cfg.optim.lr *= math.sqrt(cfg.train.batch_size_per_gpu * distributed.get_global_size() / 1024.0)
+        cfg.optim.lr *= math.sqrt(cfg.train.batch_size_per_gpu * world_size / 1024.0)
         logger.info(f"sqrt scaling learning rate; base: {base_lr}, new: {cfg.optim.lr}")
     else:
         raise NotImplementedError
@@ -46,9 +49,8 @@ def get_cfg_from_args(args):
     return cfg
 
 
-def default_setup(args):
+def default_setup(args, seed=0):
     distributed.enable(overwrite=True)
-    seed = getattr(args, "seed", 0)
     rank = distributed.get_global_rank()
 
     global logger
@@ -66,7 +68,7 @@ def setup(args):
     """
     cfg = get_cfg_from_args(args)
     os.makedirs(args.output_dir, exist_ok=True)
-    default_setup(args)
+    default_setup(args, seed=cfg.train.seed)
     apply_scaling_rules_to_cfg(cfg)
     write_config(cfg, args.output_dir)
     return cfg

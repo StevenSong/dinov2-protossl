@@ -18,7 +18,7 @@ class CXRPretrain(Dataset):
     PROTOSSL_RAD_CACHE_DIR. The target is the index of the image's source dataset in the order given.
 
     data_record is what a run records of its data (protossl_rad trainer's key names): the manifest, the sha256 of its
-    provenance.json, its image set sha256 and the dataset roots.
+    provenance.json, its image set sha256, the dataset roots and no label set.
     """
 
     def __init__(
@@ -44,6 +44,7 @@ class CXRPretrain(Dataset):
             "data_manifest_sha256": manifest.sha256,
             "image_set_sha256": manifest.image_set_sha256,
             "datasets": dict(dataset_paths),
+            "label_set": None,
         }
         self.transform = transform
         self.target_transform = target_transform

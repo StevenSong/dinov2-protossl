@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Pretrain with dinov2/train/train.py, one srun task per GPU of the job. Run it through
-# slurm/submit.sh:
+# ProtoSSL MCR pretraining with dinov2/train/train.py, one srun task per GPU of the job, as stage learn-prototypes of
+# <dataset>/<experiment> at <seed> (dinov2.train.stage_run on protossl_rad.tools.stage_runs; experiments/ submits
+# it). Run it through slurm/submit.sh:
 #
 #   1 whole node, 4 GPUs x 80 = the config's global batch of 320:
-#     slurm/submit.sh -N1 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh \
+#     slurm/submit.sh -N1 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh pretrain/protossl-mcr 0 \
 #       --config-file dinov2/configs/train/vitb14_cxr.yaml <key=value overrides...>
 #   8 GPUs, preferably on 4 nodes on one rail:
 #     slurm/submit.sh -N4 --ntasks-per-node=2 --gres=gpu:h200_rail0:2 -- slurm/train.sh ...
@@ -20,20 +21,35 @@
 # Global batch = GPUs x train.batch_size_per_gpu; the config's schedule assumes 320, so override
 # it with other GPU counts (see the config).
 #
-# output_dir is node-local, ~/protossl-dino-run/train/<job-id>/ on every node (FSDP checkpoints
-# are rank-sharded). When training ends, rank 0's node publishes config, metrics, the data
-# record and the last teacher checkpoint to PROTOSSL_DINO_SHARED_ROOT/train/<job-id>/, then
-# exports that checkpoint, checks the export against it (dinov2/train/check_export.py) and
-# publishes it too.
+# <seed> is train.seed. The stage's run dir is
+# PROTOSSL_DINO_SHARED_ROOT/runs/seed<seed>/<dataset>/<experiment>/learn-prototypes/: if its latest run has the same
+# options (the resolved config, the GPU count), inputs (the weights, the data manifest) and code, the job only prints
+# SKIP. Otherwise output_dir is node-local, ~/protossl-dino-run/staging/<job-id>/learn-prototypes/ on every node
+# (FSDP checkpoints are rank-sharded). When the job ends, rank 0's node publishes, read-only, to the run dir's
+# v<N>-<job-id>/: the config, metrics and data record, also when training fails. Only after training succeeds: the
+# last teacher checkpoint and its export (checked against it by dinov2/train/check_export.py) as
+# teacher_checkpoint.pth and protossl_export.pth; then it checks that training used the recorded config, writes
+# run.json and points latest there.
 set -euo pipefail
 
 [[ -n ${SLURM_JOB_ID:-} && -n ${PROTOSSL_DINO_COMMIT:-} ]] ||
   { echo "run through slurm/submit.sh (needs a Slurm job and slurm/job.sh's env)" >&2; exit 1; }
-(($#)) || { echo "usage: slurm/train.sh --config-file <yaml> [key=value ...]" >&2; exit 1; }
+usage="usage: slurm/train.sh <dataset>/<experiment> <seed> --config-file <yaml> [key=value ...]
+  (overrides without train.seed and train.output_dir)"
+(($# >= 4)) || { echo "$usage" >&2; exit 1; }
+run=$1 seed=$2
+shift 2
+[[ $run =~ ^[a-z0-9.-]+/[a-z0-9.-]+$ ]] || { echo "bad <dataset>/<experiment> $run" >&2; exit 1; }
+[[ $seed =~ ^[0-9]+$ ]] || { echo "bad seed $seed" >&2; exit 1; }
+[[ $1 == --config-file && -n $2 ]] || { echo "$usage" >&2; exit 1; }
+for a in "${@:3}"; do
+  [[ $a =~ ^[A-Za-z0-9_.]+= && $a != train.seed=* && $a != train.output_dir=* ]] ||
+    { echo "$usage (got $a)" >&2; exit 1; }
+done
+args=("$@" "train.seed=$seed")
 
 root=${PROTOSSL_DINO_RUN_ROOT:-$HOME/protossl-dino-run}
 shared=${PROTOSSL_DINO_SHARED_ROOT:-/shared/gpudata/songs1/protossl-dino-shared}
-out=$root/train/$SLURM_JOB_ID
 nodes=$SLURM_JOB_NUM_NODES
 
 # One task per GPU, the same count on every node.
@@ -44,6 +60,35 @@ gpus_per_node=${SLURM_GPUS_ON_NODE:-0}
 ((tasks_per_node == gpus_per_node)) ||
   { echo "need one task per GPU: $tasks_per_node tasks, $gpus_per_node GPUs per node" >&2; exit 1; }
 ((SLURM_NTASKS <= 8)) || { echo "at most 8 GPUs per job (cluster policy)" >&2; exit 1; }
+
+res=$(python -m dinov2.train.stage_run begin "$shared/runs/seed$seed/$run/learn-prototypes" \
+  --world-size "$SLURM_NTASKS" "${args[@]}" | tail -n 1)
+read -r action dest <<<"$res"
+if [[ $action == skip ]]; then
+  echo "learn-prototypes: SKIP, $dest ran with these options, inputs and code"
+  exit 0
+fi
+[[ $action == run && -d $dest ]] || { echo "unexpected stage_run begin output: $res" >&2; exit 1; }
+out=$root/staging/$SLURM_JOB_ID/learn-prototypes
+echo "learn-prototypes: publishing to $dest"
+
+publish() { # src, name: one read-only copy, visible only once complete
+  cp "$1" "$dest/.$2.tmp"
+  chmod a-w "$dest/.$2.tmp"
+  mv "$dest/.$2.tmp" "$dest/$2"
+  echo "published $dest/$2"
+}
+# Also when training fails: what there is of the config, metrics and data record. Only a run that succeeded is
+# finished: run.json, and latest points at it.
+publish_run() {
+  local rc=$? f
+  for f in config.yaml training_metrics.json data_manifest.json; do
+    if [[ -f $out/$f ]]; then publish "$out/$f" "$f" || rc=1; fi
+  done
+  if ((rc == 0)); then python -m protossl_rad.tools.stage_runs finish "$dest" || rc=$?; fi
+  exit "$rc"
+}
+trap publish_run EXIT
 
 # Rail GRES types (gres.conf) -> that rail's RoCE NIC (the OOB NIC must never carry NCCL).
 declare -A rail_nic=([h200_rail0]=rocep80s0 [h200_rail1]=rocep203s0)
@@ -110,31 +155,19 @@ train_task() {
 }
 
 srun --kill-on-bad-exit=1 --cpu-bind=none \
-  bash -c "set -euo pipefail; $(declare -f train_task); train_task $(printf '%q ' "$out" "$reverse_odd_nodes" "$@")"
+  bash -c "set -euo pipefail; $(declare -f train_task); train_task $(printf '%q ' "$out" "$reverse_odd_nodes" "${args[@]}")"
 
 # The batch step runs on the first node, which holds rank 0 and so the teacher checkpoints.
 last=$(find "$out/eval" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
 [[ -n $last ]] || { echo "no teacher checkpoint under $out/eval" >&2; exit 1; }
-iter=${last##*/}
-
-dest=$shared/train/$SLURM_JOB_ID
-mkdir -p "$dest"
-publish() { # src, name: one copy, visible only once complete
-  cp "$1" "$dest/.$2.tmp"
-  mv "$dest/.$2.tmp" "$dest/$2"
-  echo "published $dest/$2"
-}
-# The run's results first, so a failed export or check doesn't hold them back.
-publish "$out/config.yaml" config.yaml
-publish "$out/training_metrics.json" training_metrics.json
-publish "$out/data_manifest.json" data_manifest.json
-publish "$last/teacher_checkpoint.pth" "teacher_checkpoint_$iter.pth"
-
-export_file=$out/protossl_export_$iter.pth
-[[ -e $export_file ]] || python dinov2/train/export_protossl.py \
+echo "last teacher checkpoint: $last"
+publish "$last/teacher_checkpoint.pth" teacher_checkpoint.pth
+export_file=$out/protossl_export.pth
+python dinov2/train/export_protossl.py \
   --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" \
   --data-record "$out/data_manifest.json" --output "$export_file"
 # On the batch step's GPU: the export (protossl_rad) gives the teacher's outputs (dinov2).
 python dinov2/train/check_export.py \
   --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --export "$export_file"
-publish "$export_file" "${export_file##*/}"
+publish "$export_file" protossl_export.pth
+python -m dinov2.train.stage_run check "$dest" "$out/config.yaml"

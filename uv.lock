@@ -100,7 +100,7 @@ requires-dist = [
     { name = "omegaconf" },
     { name = "pandas" },
     { name = "pillow" },
-    { name = "protossl-rad", extras = ["dicom"], git = "https://github.com/StevenSong/protossl-rad?rev=aa74f75507f96b4bdc4f36f88c543b1e048373f8" },
+    { name = "protossl-rad", extras = ["dicom"], git = "https://github.com/StevenSong/protossl-rad?rev=cd692505fd9c394733d1b754e98cd8e974d18c0b" },
     { name = "pyarrow" },
     { name = "safetensors" },
     { name = "setuptools", specifier = "<81" },
@@ -535,7 +535,7 @@ wheels = [
 [[package]]
 name = "protossl-rad"
 version = "0.1.0"
-source = { git = "https://github.com/StevenSong/protossl-rad?rev=aa74f75507f96b4bdc4f36f88c543b1e048373f8#aa74f75507f96b4bdc4f36f88c543b1e048373f8" }
+source = { git = "https://github.com/StevenSong/protossl-rad?rev=cd692505fd9c394733d1b754e98cd8e974d18c0b#cd692505fd9c394733d1b754e98cd8e974d18c0b" }
 dependencies = [
     { name = "numpy" },
     { name = "pandas" },

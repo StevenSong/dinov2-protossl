@@ -17,6 +17,7 @@ from dinov2.train.ssl_meta_arch import SSLMetaArch
 from dinov2.utils.utils import _flat_block_key
 from protossl_rad.models import load_pretrained, VisionTransformer
 from protossl_rad.prototypes import subtract_cls
+from protossl_rad.tools.verify_runs import stage_record
 
 PATCH, GLOBAL = 14, 70  # 5x5 grid
 SIZES = [(GLOBAL, GLOBAL), (42, 42), (56, 84)]  # native, interpolated, non-square
@@ -83,7 +84,13 @@ def test_export_roundtrip(tmp_path):
     torch.save({"teacher": teacher.state_dict()}, checkpoint)
     OmegaConf.save(cfg, config_file)
     # as train.record_data writes it
-    record = {"data_manifest": "/m", "data_manifest_sha256": "a" * 64, "image_set_sha256": "b" * 64, "datasets": {}}
+    record = {
+        "data_manifest": "/m",
+        "data_manifest_sha256": "a" * 64,
+        "image_set_sha256": "b" * 64,
+        "datasets": {"mimic-cxr": "/x"},
+        "label_set": None,
+    }
     data_record = tmp_path / "data_manifest.json"
     data_record.write_text(json.dumps(record))
     args = ["--config-file", str(config_file), "--checkpoint", str(checkpoint), "--output", str(output)]
@@ -109,6 +116,10 @@ def test_export_roundtrip(tmp_path):
     assert info["preprocessing"] == {"image_size": GLOBAL, "mean": list(RAD_DINO_MEAN), "std": list(RAD_DINO_STD)}
     assert info["meta"]["checkpoint"] == str(checkpoint)
     assert {k: info["meta"][k] for k in record} == record
+    # what protossl_rad.tools.verify_runs reads of it
+    stage = stage_record(str(output))
+    assert stage["pipeline_stage"] == "learn-prototypes" and stage["inputs"] == [("weights", None, None)]
+    assert stage["data"] == {k: record[k] for k in ("data_manifest", "data_manifest_sha256", "label_set", "datasets")}
     assert OmegaConf.create(info["meta"]["train_config"]) == cfg
 
     with pytest.raises(FileExistsError):

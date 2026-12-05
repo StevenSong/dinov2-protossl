@@ -95,7 +95,17 @@ def main(args):
     # defaults first, for configs saved before newer keys existed
     cfg = OmegaConf.merge(OmegaConf.create(dinov2_default_config), OmegaConf.load(args.config_file))
     teacher = torch.load(args.checkpoint, map_location="cpu", weights_only=True)["teacher"]
-    meta = {"checkpoint": os.path.abspath(args.checkpoint), "config_file": os.path.abspath(args.config_file)}
+    # the stage's provenance under protossl_rad trainer's key names, which protossl_rad.tools.verify_runs reads; the
+    # weights' sha256 is the config's, which training checked them against
+    meta = {
+        "pipeline_stage": "learn-prototypes",
+        "pretrained_weights": os.path.abspath(cfg.student.pretrained_weights) if cfg.student.pretrained_weights else None,
+        "pretrained_weights_sha256": cfg.student.pretrained_weights_sha256 or None,
+        "checkpoint": os.path.abspath(args.checkpoint),
+        "config_file": os.path.abspath(args.config_file),
+        "commit": os.environ.get("PROTOSSL_DINO_COMMIT"),
+        "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+    }
     if args.data_record is not None:
         with open(args.data_record) as f:
             meta.update(json.load(f))
