@@ -15,6 +15,12 @@ compute_precision:
         param_dtype: fp16
         reduce_dtype: fp16
         buffer_dtype: fp32
+    cls_head:
+      sharding_strategy: SHARD_GRAD_OP
+      mixed_precision:
+        param_dtype: fp16
+        reduce_dtype: fp16
+        buffer_dtype: fp32
     ibot_head:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
@@ -29,6 +35,12 @@ compute_precision:
         reduce_dtype: fp16
         buffer_dtype: fp32
     dino_head:
+      sharding_strategy: SHARD_GRAD_OP
+      mixed_precision:
+        param_dtype: fp16
+        reduce_dtype: fp32
+        buffer_dtype: fp32
+    cls_head:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
         param_dtype: fp16
@@ -81,6 +93,16 @@ proto:
   # student, so with student.drop_path_rate > 0 the full-depth teacher can still collapse
   token_koleo_loss_weight: 0.0
   token_koleo_tokens_per_image: 8
+  # training-only heads, not exported (the export stays SupProto's ViT + bank):
+  # projector: the bank's activations go through a DINO-head-shaped MLP before the DINO softmax (dino.head_*), the
+  # iBOT activations through their own (ibot.head_*), so the prototypes are a code the projector reads, not the
+  # softmax classes. their targets use train.centering; proto.logit_scale is then unused
+  projector: false
+  # cls_head: DINOv2's DINO head (dino.head_*) on the CLS token next to the bank, with DINOv2's CLS KoLeo
+  # (dino.koleo_loss_weight). both standard heads use softmax centering, as DINOv2's defaults
+  cls_head: false
+  # patch_ibot_head: DINOv2's iBOT head (ibot.head_*) on the masked patch tokens next to the bank's iBOT
+  patch_ibot_head: false
 train:
   batch_size_per_gpu: 64
   dataset_path: ImageNet:split=TRAIN

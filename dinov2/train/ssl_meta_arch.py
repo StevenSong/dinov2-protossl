@@ -76,7 +76,12 @@ class SSLMetaArch(nn.Module):
 
         self.embed_dim = embed_dim
         self.do_proto = cfg.proto.enabled
-        self.dino_out_dim = cfg.proto.n_prototypes if self.do_proto else cfg.dino.head_n_prototypes
+        self.proto_projector = self.do_proto and cfg.proto.projector
+        self.proto_cls_head = self.do_proto and cfg.proto.cls_head
+        self.proto_patch_ibot_head = self.do_proto and cfg.proto.patch_ibot_head
+        self.dino_out_dim = (
+            cfg.proto.n_prototypes if self.do_proto and not self.proto_projector else cfg.dino.head_n_prototypes
+        )
 
         self.do_dino = cfg.dino.loss_weight > 0
         self.do_koleo = cfg.dino.koleo_loss_weight > 0
@@ -89,8 +94,10 @@ class SSLMetaArch(nn.Module):
                 raise ValueError("proto.enabled needs the DINO loss (dino.loss_weight > 0)")
             if self.ibot_separate_head:
                 raise ValueError("proto.enabled shares the prototype bank with iBOT, set ibot.separate_head=false")
-            if self.do_koleo:
+            if self.do_koleo and not self.proto_cls_head:
                 raise ValueError("proto.enabled has its own KoLeo (proto.*), set dino.koleo_loss_weight=0")
+            if self.proto_patch_ibot_head and not self.do_ibot:
+                raise ValueError("proto.patch_ibot_head needs the iBOT loss (ibot.loss_weight > 0)")
 
         logger.info("OPTIONS -- DINO")
         if self.do_dino:
@@ -128,6 +135,17 @@ class SSLMetaArch(nn.Module):
             self.proto_token_koleo_loss_weight = cfg.proto.token_koleo_loss_weight
             if self.proto_token_koleo_loss_weight > 0:
                 self.token_koleo_loss = KoLeoLoss()
+            projectors = None
+            if self.proto_projector:
+                projectors = {
+                    kind: dict(
+                        out_dim=head_cfg.head_n_prototypes,
+                        hidden_dim=head_cfg.head_hidden_dim,
+                        bottleneck_dim=head_cfg.head_bottleneck_dim,
+                        nlayers=head_cfg.head_nlayers,
+                    )
+                    for kind, head_cfg in (("image", cfg.dino), ("patch", cfg.ibot))
+                }
             dino_head = partial(
                 PrototypeHead,
                 n_prototypes=cfg.proto.n_prototypes,
@@ -135,7 +153,32 @@ class SSLMetaArch(nn.Module):
                 dim=embed_dim,
                 radius=cfg.proto.radius,
                 chunk_size=cfg.proto.chunk_size,
+                projectors=projectors,
             )
+            # DINOv2's own heads next to the bank, each with its own softmax centering
+            if self.proto_cls_head:
+                # the teacher gets the student's weights in prepare_for_distributed_training
+                for model_dict in (student_model_dict, teacher_model_dict):
+                    model_dict["cls_head"] = DINOHead(
+                        in_dim=embed_dim,
+                        out_dim=cfg.dino.head_n_prototypes,
+                        hidden_dim=cfg.dino.head_hidden_dim,
+                        bottleneck_dim=cfg.dino.head_bottleneck_dim,
+                        nlayers=cfg.dino.head_nlayers,
+                    )
+                self.cls_dino_loss = DINOLoss(cfg.dino.head_n_prototypes)
+                if self.do_koleo:
+                    self.koleo_loss = KoLeoLoss()
+            if self.proto_patch_ibot_head:
+                for model_dict in (student_model_dict, teacher_model_dict):
+                    model_dict["ibot_head"] = DINOHead(
+                        in_dim=embed_dim,
+                        out_dim=cfg.ibot.head_n_prototypes,
+                        hidden_dim=cfg.ibot.head_hidden_dim,
+                        bottleneck_dim=cfg.ibot.head_bottleneck_dim,
+                        nlayers=cfg.ibot.head_nlayers,
+                    )
+                self.patch_ibot_loss = iBOTPatchLoss(cfg.ibot.head_n_prototypes)
 
         if self.do_dino or self.do_ibot:
             student_model_dict["dino_head"] = dino_head()
@@ -150,6 +193,8 @@ class SSLMetaArch(nn.Module):
             assert max(cfg.ibot.mask_ratio_min_max) > 0, "please provide a positive mask ratio tuple for ibot"
             assert cfg.ibot.mask_sample_probability > 0, "please provide a positive mask probability for ibot"
             self.ibot_out_dim = cfg.ibot.head_n_prototypes if self.ibot_separate_head else self.dino_out_dim
+            if self.proto_projector:
+                self.ibot_out_dim = cfg.ibot.head_n_prototypes
             self.ibot_patch_loss = iBOTPatchLoss(self.ibot_out_dim)
             if self.ibot_separate_head:
                 logger.info(f"OPTIONS -- IBOT -- loss_weight: {cfg.ibot.loss_weight}")
@@ -512,8 +557,13 @@ class SSLMetaArch(nn.Module):
                 image_queries["window"] = (_random_window(teacher_tokens, global_grid, local_grid), local_grid)
             patch_queries = {"ibot": (teacher_tokens, global_grid, ibot_rows, ibot_anchors, None)} if do_ibot else None
             teacher_head_out = self.teacher.dino_head(image_queries, patch_queries)
-            # every teacher output is an activation; scaled before centering, so the window gap is in logit units too
-            teacher_head_out = {k: logit_scale * v for k, v in teacher_head_out.items()}
+            # the bank's activations, scaled as before centering (without a projector), so the window gap is in logit
+            # units too
+            activations = {
+                k: logit_scale * teacher_head_out.get(f"{k}_activations", teacher_head_out[k]) for k in image_queries
+            }
+            if not self.proto_projector:
+                teacher_head_out = {k: logit_scale * v for k, v in teacher_head_out.items()}
             # chunked and cat'd in reverse so A is matched to B in the global crops dino loss
             teacher_global = teacher_head_out["global"].chunk(n_global_crops)
             teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered = self.teacher_targets(
@@ -528,7 +578,7 @@ class SSLMetaArch(nn.Module):
                 centering=centering,
             )
             if n_local_crops > 0:
-                gap = teacher_head_out["global"] - teacher_head_out["window"]  # (2B, P)
+                gap = activations["global"] - activations["window"]  # (2B, P)
                 loss_dict["diag_window_gap_mean"] = gap.float().mean()
                 loss_dict["diag_window_gap_std"] = gap.float().std(dim=-1).mean()  # softmax ignores a uniform shift
             target_mean = teacher_dino_softmaxed_centered_list.flatten(0, 1).float().mean(dim=0)
@@ -539,6 +589,26 @@ class SSLMetaArch(nn.Module):
             )
             # length of the mean normalized teacher token of an image: -> 1 as the backbone maps all its tokens to one
             loss_dict["diag_token_alignment"] = F.normalize(teacher_tokens.float(), dim=-1).mean(1).norm(dim=-1).mean()
+            # distinct most-activated prototypes over the batch's global crops: with a projector nothing balances them
+            loss_dict["diag_bank_batch_winners"] = activations["global"].argmax(-1).unique().numel() * torch.ones(
+                (), device=device
+            )
+            if self.proto_cls_head:
+                teacher_cls = teacher_out["x_norm_clstoken"].chunk(n_global_crops)
+                # in reverse so A is matched to B, as the bank's targets
+                teacher_cls_logits = self.teacher.cls_head(torch.cat((teacher_cls[1], teacher_cls[0])))
+                teacher_cls_targets = self.cls_dino_loss.softmax_center_teacher(
+                    teacher_cls_logits, teacher_temp=teacher_temp
+                ).view(n_global_crops, -1, teacher_cls_logits.shape[-1])
+                self.cls_dino_loss.update_center(teacher_cls_logits)
+            if self.proto_patch_ibot_head:
+                teacher_patch_logits = self.teacher.ibot_head(
+                    teacher_out["x_norm_patchtokens"].flatten(0, 1)[mask_indices_list]
+                )
+                teacher_patch_targets = self.patch_ibot_loss.softmax_center_teacher(
+                    teacher_patch_logits.unsqueeze(0), teacher_temp=teacher_temp
+                ).squeeze(0)
+                self.patch_ibot_loss.update_center(teacher_patch_logits.unsqueeze(0))
         reshard_fsdp_model(self.teacher)
 
         # student
@@ -567,9 +637,10 @@ class SSLMetaArch(nn.Module):
             coherence_margin=self.cfg.proto.coherence_margin,
             subprototype_max_cos=self.cfg.proto.subprototype_max_cos,
         )
-        # only the activations, not the bank losses and statistics
-        for k in (*image_queries, *(patch_queries or {})):
-            student_head_out[k] = logit_scale * student_head_out[k]
+        # only the activations, not the bank losses and statistics; a projector's outputs aren't activations
+        if not self.proto_projector:
+            for k in (*image_queries, *(patch_queries or {})):
+                student_head_out[k] = logit_scale * student_head_out[k]
 
         if n_local_crops > 0:
             dino_local_crops_loss = self.dino_loss(
@@ -623,6 +694,55 @@ class SSLMetaArch(nn.Module):
             loss_dict["ibot_loss"] = ibot_patch_loss / 2
             loss_accumulator += self.ibot_loss_weight * ibot_patch_loss
 
+        # DINOv2's heads next to the bank: the same loss terms and scales as forward_backward's
+        if self.proto_cls_head:
+            cls_inputs = [student_global_out["x_norm_clstoken"]]
+            if n_local_crops > 0:
+                cls_inputs.append(student_local_out["x_norm_clstoken"])
+            n_global_rows = cls_inputs[0].shape[0]
+            cls_logits = self.student.cls_head(torch.cat(cls_inputs))
+            if n_local_crops > 0:
+                cls_local_loss = self.cls_dino_loss(
+                    student_output_list=cls_logits[n_global_rows:].chunk(n_local_crops),
+                    teacher_out_softmaxed_centered_list=teacher_cls_targets,
+                ) / (n_global_crops_loss_terms + n_local_crops_loss_terms)
+                loss_dict["cls_dino_local_crops_loss"] = cls_local_loss
+                loss_accumulator += self.dino_loss_weight * cls_local_loss
+            cls_global_loss = (
+                self.cls_dino_loss(
+                    student_output_list=[cls_logits[:n_global_rows]],
+                    teacher_out_softmaxed_centered_list=[teacher_cls_targets.flatten(0, 1)],
+                )
+                * loss_scales
+                / (n_global_crops_loss_terms + n_local_crops_loss_terms)
+            )
+            loss_dict["cls_dino_global_crops_loss"] = cls_global_loss
+            loss_accumulator += self.dino_loss_weight * cls_global_loss
+            if self.do_koleo:
+                # not between the CLS tokens of one image, as DINOv2
+                cls_koleo_loss = self.cfg.dino.koleo_loss_weight * sum(
+                    self.koleo_loss(p) for p in student_global_out["x_norm_clstoken"].chunk(n_global_crops)
+                )
+                loss_dict["cls_koleo_loss"] = cls_koleo_loss / loss_scales
+                loss_accumulator += cls_koleo_loss
+        if self.proto_patch_ibot_head:
+            student_patch_logits = self.student.ibot_head(
+                student_global_out["x_norm_patchtokens"].flatten(0, 1)[mask_indices_list]
+            )
+            patch_ibot_loss = (
+                self.patch_ibot_loss.forward_masked(
+                    student_patch_logits,
+                    teacher_patch_targets,
+                    student_masks_flat=masks,
+                    n_masked_patches=n_masked_patches,
+                    masks_weight=masks_weight,
+                )
+                * loss_scales
+                * ibot_loss_scale
+            )
+            loss_dict["patch_ibot_loss"] = patch_ibot_loss / 2
+            loss_accumulator += self.ibot_loss_weight * patch_ibot_loss
+
         self.backprop_loss(loss_accumulator)
 
         self.fsdp_synchronize_streams()
@@ -635,7 +755,8 @@ class SSLMetaArch(nn.Module):
             # every FSDP root and its nested instances use the teacher backbone's streams. torch >= 2.1 has no
             # _streams dict: these are the attributes FSDP's lazy init shares from a root to its nested instances
             streams = {name: getattr(self.teacher.backbone, name) for name in _FSDP_STREAM_ATTRS}
-            for root in (self.student.backbone, self.student.dino_head, self.teacher.dino_head):
+            roots = [*self.student.values(), *(m for k, m in self.teacher.items() if k != "backbone")]
+            for root in roots:
                 for state in _get_fsdp_states(root):
                     for name, stream in streams.items():
                         setattr(state, name, stream)

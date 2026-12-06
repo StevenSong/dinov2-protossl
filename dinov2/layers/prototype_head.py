@@ -6,12 +6,16 @@ from torch import nn
 
 from protossl_rad.prototypes import PrototypeBank
 
+from .dino_head import DINOHead
+
 
 class PrototypeHead(nn.Module):
     """
     PrototypeBank as one FSDP unit. FSDP only gathers the sharded bank inside forward, so everything that uses it
     (matching, the bank regularizers, statistics) goes through forward. the bank is named last_layer so
-    optim.freeze_last_layer_epochs freezes it like the last layer of the DINO head
+    optim.freeze_last_layer_epochs freezes it like the last layer of the DINO head. projectors (training only, not
+    exported): {"image": DINOHead kwargs, "patch": DINOHead kwargs} without in_dim, heads on the image-level and the
+    anchored activations
     """
 
     def __init__(
@@ -22,6 +26,7 @@ class PrototypeHead(nn.Module):
         dim: int,
         radius: int,
         chunk_size: int | None = None,
+        projectors: dict[str, dict] | None = None,
     ):
         super().__init__()
         self.last_layer = PrototypeBank(
@@ -31,6 +36,11 @@ class PrototypeHead(nn.Module):
             radius=radius,
             chunk_size=chunk_size,
         )
+        self.projectors = None
+        if projectors is not None:
+            self.projectors = nn.ModuleDict(
+                {kind: DINOHead(in_dim=n_prototypes, **kwargs) for kind, kwargs in projectors.items()}
+            )
 
     def forward(
         self,
@@ -47,11 +57,17 @@ class PrototypeHead(nn.Module):
             rows[q] -> activations (Q, P), see PrototypeBank.anchored
         regularize: also return the "koleo" and "coherence" losses, "separation" if subprototype_max_cos is given, and
             the bank statistics (as "bank_<name>")
+        with projectors, out[name] is the projector's output and out[f"{name}_activations"] the activations
         """
         bank = self.last_layer
         out = {name: bank(tokens, grid).activations for name, (tokens, grid) in image_queries.items()}
         for name, (tokens, grid, rows, anchors, grad_mask) in (patch_queries or {}).items():
             out[name] = bank.anchored(tokens, grid, rows=rows, anchors=anchors, grad_mask=grad_mask).activations
+        if self.projectors is not None:
+            kinds = {**{name: "image" for name in image_queries}, **{name: "patch" for name in patch_queries or {}}}
+            for name, kind in kinds.items():
+                out[f"{name}_activations"] = out[name]
+                out[name] = self.projectors[kind](out[name])
         if regularize:
             out["koleo"] = bank.koleo_loss()
             out["coherence"] = bank.coherence_loss(coherence_margin)

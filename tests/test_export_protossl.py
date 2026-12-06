@@ -131,6 +131,22 @@ def test_export_roundtrip(tmp_path):
     assert len(diffs) == 3 * len(SIZES) and set(diffs.values()) == {0.0}
 
 
+def test_export_drops_enabled_training_heads():
+    heads = {"dino": {"head_n_prototypes": 16, "head_hidden_dim": 32, "head_bottleneck_dim": 8},
+             "ibot": {"head_n_prototypes": 12, "head_hidden_dim": 32, "head_bottleneck_dim": 8}}
+    cfg = make_cfg(proto={"projector": True, "cls_head": True, "patch_ibot_head": True}, **heads)
+    state_dict = make_teacher(cfg).state_dict()
+    prefixes = ("dino_head.projectors.", "cls_head.", "ibot_head.")
+    assert all(any(k.startswith(p) for k in state_dict) for p in prefixes)
+    plain = {k: v for k, v in state_dict.items() if not k.startswith(prefixes)}
+    exported, expected = export_protossl(cfg, state_dict), export_protossl(make_cfg(**heads), plain)
+    for key in ("backbone", "prototypes", "vit", "prototype_bank", "preprocessing"):
+        assert str(exported[key]) == str(expected[key]), key
+    # a head the run didn't enable is still a mismatched checkpoint
+    with pytest.raises(ValueError, match="besides the backbone"):
+        export_protossl(make_cfg(proto={"projector": True}, **heads), state_dict)
+
+
 def test_export_rejects_non_proto_runs():
     with pytest.raises(ValueError, match="proto.enabled"):
         export_protossl(make_cfg(proto={"enabled": False}), {})

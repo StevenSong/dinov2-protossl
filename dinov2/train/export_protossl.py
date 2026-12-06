@@ -20,6 +20,16 @@ from dinov2.utils.utils import _flat_block_key
 BANK_KEY = "dino_head.last_layer.prototypes"
 
 
+def training_only_prefixes(cfg) -> tuple[str, ...]:
+    # the teacher state dict keys of the training-only heads the run enabled, which aren't exported
+    enabled = {
+        "dino_head.projectors.": cfg.proto.projector,
+        "cls_head.": cfg.proto.cls_head,
+        "ibot_head.": cfg.proto.patch_ibot_head,
+    }
+    return tuple(prefix for prefix, on in enabled.items() if on)
+
+
 def _normalization(cfg):
     # the mean / std the training augmentation normalized with
     if cfg.train.cxr_augmentation:
@@ -43,7 +53,11 @@ def export_protossl(cfg, teacher_state_dict: dict[str, torch.Tensor], meta: dict
         raise NotImplementedError("protossl_rad's ViT has no register tokens, SwiGLU FFN or channel-adaptive input")
 
     backbone = {k.removeprefix("backbone."): v for k, v in teacher_state_dict.items() if k.startswith("backbone.")}
-    others = sorted(set(teacher_state_dict) - {f"backbone.{k}" for k in backbone})
+    others = sorted(
+        k
+        for k in set(teacher_state_dict) - {f"backbone.{k}" for k in backbone}
+        if not k.startswith(training_only_prefixes(cfg))
+    )
     if others != [BANK_KEY]:
         raise ValueError(f"expected the backbone and {BANK_KEY} in the teacher state dict, besides the backbone: {others}")
     # the training layout (e.g. block_chunks), checked strictly against the run's config

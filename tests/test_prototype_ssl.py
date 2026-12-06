@@ -1,7 +1,6 @@
 # CPU tests of the ProtoSSL training step (SSLMetaArch with proto.enabled). run from the repo root:
 #   python -m pytest tests
 # backbones are replaced by small stubs (the real ViT needs xformers for multi-crop forwards), no FSDP
-import copy
 import math
 import random
 
@@ -126,23 +125,28 @@ def manual_loss(model, data):
     n_terms = 2 + 2 * N_LOCAL
     scale = cfg.proto.logit_scale
 
+    def bank_logits(head, activations, kind):
+        # the softmax inputs: a projector's outputs, else the scaled activations
+        return head.projectors[kind](activations) if cfg.proto.projector else scale * activations
+
     with torch.no_grad():
         t_out = teacher.backbone(data["collated_global_crops"])
         t_tokens = subtract_cls(t_out["x_norm_clstoken"], t_out["x_norm_patchtokens"])
-        t_act = scale * t_bank(t_tokens, g_grid).activations
+        t_act = bank_logits(teacher.dino_head, t_bank(t_tokens, g_grid).activations, "image")
         # crop A's teacher is the target of crop B's student and vice versa
         t_targets = F.softmax(torch.cat(t_act.chunk(2)[::-1]) / TEACHER_TEMP, dim=-1)
-        t_ibot = scale * t_bank.anchored(t_tokens, g_grid, rows=rows, anchors=anchors).activations
-        t_ibot = F.softmax(t_ibot / TEACHER_TEMP, -1)
+        t_ibot = t_bank.anchored(t_tokens, g_grid, rows=rows, anchors=anchors).activations
+        t_ibot = F.softmax(bank_logits(teacher.dino_head, t_ibot, "patch") / TEACHER_TEMP, -1)
 
     s_global, s_local = student.backbone(
         [data["collated_global_crops"], data["collated_local_crops"]], masks=[masks, None]
     )
     s_tokens = subtract_cls(s_global["x_norm_clstoken"], s_global["x_norm_patchtokens"])
     l_tokens = subtract_cls(s_local["x_norm_clstoken"], s_local["x_norm_patchtokens"])
-    s_act = scale * s_bank(s_tokens, g_grid).activations
-    l_act = scale * s_bank(l_tokens, l_grid).activations
-    s_ibot = scale * s_bank.anchored(s_tokens, g_grid, rows=rows, anchors=anchors, grad_mask=masks).activations
+    s_act = bank_logits(student.dino_head, s_bank(s_tokens, g_grid).activations, "image")
+    l_act = bank_logits(student.dino_head, s_bank(l_tokens, l_grid).activations, "image")
+    s_ibot = s_bank.anchored(s_tokens, g_grid, rows=rows, anchors=anchors, grad_mask=masks).activations
+    s_ibot = bank_logits(student.dino_head, s_ibot, "patch")
 
     local = sum(cross_entropy(t, s).mean() for s in l_act.chunk(N_LOCAL) for t in t_targets.chunk(2)) / n_terms
     global_ = cross_entropy(t_targets, s_act).mean() * 2 / n_terms
@@ -163,6 +167,27 @@ def manual_loss(model, data):
         )
         losses["token_koleo_loss"] = token_koleo
         total = total + token_koleo
+    if cfg.proto.cls_head:
+        with torch.no_grad():
+            t_cls = teacher.cls_head(torch.cat(t_out["x_norm_clstoken"].chunk(2)[::-1]))
+            t_cls = F.softmax(t_cls / TEACHER_TEMP, dim=-1)
+        s_cls, l_cls = student.cls_head(s_global["x_norm_clstoken"]), student.cls_head(s_local["x_norm_clstoken"])
+        cls_local = sum(cross_entropy(t, s).mean() for s in l_cls.chunk(N_LOCAL) for t in t_cls.chunk(2)) / n_terms
+        cls_global = cross_entropy(t_cls, s_cls).mean() * 2 / n_terms
+        losses |= {"cls_dino_local_crops_loss": cls_local, "cls_dino_global_crops_loss": cls_global}
+        total = total + cls_local + cls_global
+        if cfg.dino.koleo_loss_weight > 0:
+            cls_koleo = cfg.dino.koleo_loss_weight * sum(KoLeoLoss()(c) for c in s_global["x_norm_clstoken"].chunk(2))
+            losses["cls_koleo_loss"] = cls_koleo / 2
+            total = total + cls_koleo
+    if cfg.proto.patch_ibot_head:
+        with torch.no_grad():
+            t_patch = teacher.ibot_head(t_out["x_norm_patchtokens"].flatten(0, 1)[idx])
+            t_patch = F.softmax(t_patch / TEACHER_TEMP, dim=-1)
+        s_patch = student.ibot_head(s_global["x_norm_patchtokens"].flatten(0, 1)[idx])
+        patch = (cross_entropy(t_patch, s_patch) * data["masks_weight"]).sum() / masks.shape[0]
+        losses["patch_ibot_loss"] = patch / 2
+        total = total + patch
     losses |= {
         "dino_local_crops_loss": local,
         "dino_global_crops_loss": global_,
@@ -190,8 +215,46 @@ def first_tokens(monkeypatch):
     ],
 )
 def test_forward_backward_matches_manual(proto, first_tokens):
-    model = make_model(make_cfg(proto=proto))
-    reference = copy.deepcopy(model)
+    check_matches_manual(make_cfg(proto=proto))
+
+
+# small DINOv2 heads / projectors
+HEADS = {
+    "dino": {"head_n_prototypes": 16, "head_hidden_dim": 32, "head_bottleneck_dim": 8},
+    "ibot": {"head_n_prototypes": 12, "head_hidden_dim": 32, "head_bottleneck_dim": 8},
+}
+
+
+@pytest.mark.parametrize(
+    "proto, koleo",
+    [
+        ({"projector": True}, 0),
+        # the projector makes logit_scale unused
+        ({"projector": True, "logit_scale": 3.7}, 0),
+        ({"projector": True, "cls_head": True}, 0.1),
+        ({"cls_head": True}, 0),
+        ({"projector": True, "cls_head": True, "patch_ibot_head": True}, 0.1),
+        ({"patch_ibot_head": True, "token_koleo_loss_weight": 0.5}, 0),
+    ],
+)
+def test_heads_match_manual(proto, koleo, first_tokens):
+    cfg = make_cfg(proto=proto, dino={**HEADS["dino"], "koleo_loss_weight": koleo}, ibot=HEADS["ibot"])
+    model = check_matches_manual(cfg)
+    if cfg.proto.projector:
+        assert model.dino_out_dim == 16 and model.ibot_out_dim == 12
+        for kind in ("image", "patch"):
+            assert model.student.dino_head.projectors[kind].last_layer.weight_v.grad.abs().sum() > 0
+    for key in ("cls_head", "ibot_head"):
+        if key in model.student:
+            assert model.student[key].last_layer.weight_v.grad.abs().sum() > 0
+
+
+def check_matches_manual(cfg):
+    model = make_model(cfg)
+    # built again rather than deepcopied (weight_norm heads can't be)
+    reference = make_model(cfg)
+    for (name, p), q in zip(model.state_dict().items(), reference.state_dict().values()):
+        assert torch.equal(p, q), name
     data = make_batch()
 
     loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
@@ -207,11 +270,13 @@ def test_forward_backward_matches_manual(proto, first_tokens):
         if ref is None:
             assert p.grad is None or not p.grad.any(), name
             continue
-        torch.testing.assert_close(p.grad, ref, msg=name)
+        # float32 summation order (the model batches rows the manual loss doesn't), relative to the largest entry
+        torch.testing.assert_close(p.grad, ref, atol=max(1e-5, 1e-6 * float(ref.abs().max())), rtol=1.3e-6, msg=name)
         n_with_grad += 1
     assert model.student.dino_head.last_layer.prototypes.grad.abs().sum() > 0
     assert n_with_grad >= 6  # bank + every stub backbone parameter
     assert all(p.grad is None for p in model.teacher.parameters())
+    return model
 
 
 def test_diagnostics_logged():
@@ -224,6 +289,7 @@ def test_diagnostics_logged():
         "diag_teacher_perplexity",
         "diag_teacher_entropy",
         "diag_token_alignment",
+        "diag_bank_batch_winners",
         "diag_bank_norm",
         "diag_bank_worst_within_dist",
         "diag_bank_within_cos",
@@ -235,6 +301,7 @@ def test_diagnostics_logged():
     assert 1 <= loss_dict["diag_teacher_perplexity"] <= model.cfg.proto.n_prototypes
     assert 0 <= loss_dict["diag_teacher_entropy"] <= math.log(model.cfg.proto.n_prototypes) + 1e-4
     assert 0 <= loss_dict["diag_token_alignment"] <= 1 + 1e-4
+    assert 1 <= loss_dict["diag_bank_batch_winners"] <= min(2 * BATCH, model.cfg.proto.n_prototypes)
     # bank initialized normalized, KoLeo/coherence see the same bank
     torch.testing.assert_close(loss_dict["diag_bank_norm"], torch.tensor(1.0))
 
@@ -360,7 +427,12 @@ def test_bank_is_last_layer_with_weight_decay():
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"ibot": {"separate_head": True}}, {"dino": {"koleo_loss_weight": 0.1}}, {"dino": {"loss_weight": 0}}],
+    [
+        {"ibot": {"separate_head": True}},
+        {"dino": {"koleo_loss_weight": 0.1}},
+        {"dino": {"loss_weight": 0}},
+        {"proto": {"patch_ibot_head": True}, "ibot": {"loss_weight": 0}},
+    ],
 )
 def test_invalid_configs(overrides):
     with pytest.raises(ValueError):

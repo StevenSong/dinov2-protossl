@@ -13,6 +13,7 @@ from torch import nn
 
 from dinov2.configs import dinov2_default_config
 from dinov2.models import build_model_from_cfg
+from dinov2.train.export_protossl import training_only_prefixes
 
 FEATURES = ("x_norm_clstoken", "x_norm_patchtokens")
 
@@ -30,7 +31,9 @@ def load_teacher(cfg, checkpoint: str) -> nn.ModuleDict:
         chunk_size=cfg.proto.chunk_size,
     )
     teacher = nn.ModuleDict({"backbone": backbone, "dino_head": head})
-    teacher.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True)["teacher"], strict=True)
+    state_dict = torch.load(checkpoint, map_location="cpu", weights_only=True)["teacher"]
+    state_dict = {k: v for k, v in state_dict.items() if not k.startswith(training_only_prefixes(cfg))}
+    teacher.load_state_dict(state_dict, strict=True)
     return teacher
 
 
