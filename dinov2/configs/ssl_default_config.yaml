@@ -96,7 +96,8 @@ proto:
   # training-only heads, not exported (the export stays SupProto's ViT + bank):
   # projector: the bank's activations go through a DINO-head-shaped MLP before the DINO softmax (dino.head_*), the
   # iBOT activations through their own (ibot.head_*), so the prototypes are a code the projector reads, not the
-  # softmax classes. their targets use train.centering; proto.logit_scale is then unused
+  # softmax classes. a projector first standardizes each image's activations over the prototypes (LayerNorm without
+  # parameters). their targets use train.centering; proto.logit_scale is then unused
   projector: false
   # cls_head: DINOv2's DINO head (dino.head_*) on the CLS token next to the bank, with DINOv2's CLS KoLeo
   # (dino.koleo_loss_weight). both standard heads use softmax centering, as DINOv2's defaults

@@ -243,7 +243,8 @@ def test_heads_match_manual(proto, koleo, first_tokens):
     if cfg.proto.projector:
         assert model.dino_out_dim == 16 and model.ibot_out_dim == 12
         for kind in ("image", "patch"):
-            assert model.student.dino_head.projectors[kind].last_layer.weight_v.grad.abs().sum() > 0
+            projector = model.student.dino_head.projectors[kind]
+            assert isinstance(projector[0], nn.LayerNorm) and projector[1].last_layer.weight_v.grad.abs().sum() > 0
     for key in ("cls_head", "ibot_head"):
         if key in model.student:
             assert model.student[key].last_layer.weight_v.grad.abs().sum() > 0

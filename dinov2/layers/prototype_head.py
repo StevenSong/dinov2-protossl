@@ -38,8 +38,15 @@ class PrototypeHead(nn.Module):
         )
         self.projectors = None
         if projectors is not None:
+            # each image's activations standardized over the prototypes, as DINOv2's head reads final-norm tokens:
+            # they share most of their value (cosines around one mean), so a raw projector maps every image alike
             self.projectors = nn.ModuleDict(
-                {kind: DINOHead(in_dim=n_prototypes, **kwargs) for kind, kwargs in projectors.items()}
+                {
+                    kind: nn.Sequential(
+                        nn.LayerNorm(n_prototypes, elementwise_affine=False), DINOHead(in_dim=n_prototypes, **kwargs)
+                    )
+                    for kind, kwargs in projectors.items()
+                }
             )
 
     def forward(
