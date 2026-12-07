@@ -104,6 +104,11 @@ proto:
   cls_head: false
   # patch_ibot_head: DINOv2's iBOT head (ibot.head_*) on the masked patch tokens next to the bank's iBOT
   patch_ibot_head: false
+  # teacher temperatures of cls_head's and patch_ibot_head's targets, warmed up over teacher.warmup_teacher_temp_epochs
+  # as the bank's: without a projector the bank's targets want a far lower temperature than DINOv2's heads.
+  # null = teacher.warmup_teacher_temp / teacher.teacher_temp
+  head_warmup_teacher_temp: null
+  head_teacher_temp: null
 train:
   batch_size_per_gpu: 64
   dataset_path: ImageNet:split=TRAIN

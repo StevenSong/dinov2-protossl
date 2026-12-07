@@ -305,9 +305,9 @@ class SSLMetaArch(nn.Module):
 
         return teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered
 
-    def forward_backward(self, images, teacher_temp, centering=None):
+    def forward_backward(self, images, teacher_temp, head_teacher_temp=None, centering=None):
         if self.do_proto:
-            return self.forward_backward_proto(images, teacher_temp, centering=centering)
+            return self.forward_backward_proto(images, teacher_temp, head_teacher_temp, centering=centering)
 
         n_global_crops = 2
         assert n_global_crops == 2
@@ -504,7 +504,7 @@ class SSLMetaArch(nn.Module):
 
         return loss_dict
 
-    def forward_backward_proto(self, images, teacher_temp, centering=None):
+    def forward_backward_proto(self, images, teacher_temp, head_teacher_temp=None, centering=None):
         """
         forward_backward with the prototype head: image-level greedy activations of the CLS-subtracted patch tokens
         take the place of the DINO head outputs on CLS tokens, and activations anchored at each masked patch the place
@@ -513,6 +513,8 @@ class SSLMetaArch(nn.Module):
         """
         from protossl_rad.prototypes import subtract_cls
 
+        if head_teacher_temp is None:  # cls_head's and patch_ibot_head's
+            head_teacher_temp = teacher_temp
         n_global_crops = 2
         n_local_crops = self.cfg.crops.local_crops_number
         do_ibot = self.do_ibot
@@ -598,7 +600,7 @@ class SSLMetaArch(nn.Module):
                 # in reverse so A is matched to B, as the bank's targets
                 teacher_cls_logits = self.teacher.cls_head(torch.cat((teacher_cls[1], teacher_cls[0])))
                 teacher_cls_targets = self.cls_dino_loss.softmax_center_teacher(
-                    teacher_cls_logits, teacher_temp=teacher_temp
+                    teacher_cls_logits, teacher_temp=head_teacher_temp
                 ).view(n_global_crops, -1, teacher_cls_logits.shape[-1])
                 self.cls_dino_loss.update_center(teacher_cls_logits)
             if self.proto_patch_ibot_head:
@@ -606,7 +608,7 @@ class SSLMetaArch(nn.Module):
                     teacher_out["x_norm_patchtokens"].flatten(0, 1)[mask_indices_list]
                 )
                 teacher_patch_targets = self.patch_ibot_loss.softmax_center_teacher(
-                    teacher_patch_logits.unsqueeze(0), teacher_temp=teacher_temp
+                    teacher_patch_logits.unsqueeze(0), teacher_temp=head_teacher_temp
                 ).squeeze(0)
                 self.patch_ibot_loss.update_center(teacher_patch_logits.unsqueeze(0))
         reshard_fsdp_model(self.teacher)

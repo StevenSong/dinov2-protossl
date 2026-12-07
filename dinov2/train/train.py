@@ -96,6 +96,16 @@ def build_schedulers(cfg):
     wd_schedule = CosineScheduler(**wd)
     momentum_schedule = CosineScheduler(**momentum)
     teacher_temp_schedule = CosineScheduler(**teacher_temp)
+    head_teacher_temp = cfg.proto.head_teacher_temp
+    head_warmup_teacher_temp = cfg.proto.head_warmup_teacher_temp
+    teacher_temp.update(
+        base_value=cfg.teacher["teacher_temp"] if head_teacher_temp is None else head_teacher_temp,
+        final_value=cfg.teacher["teacher_temp"] if head_teacher_temp is None else head_teacher_temp,
+        start_warmup_value=(
+            cfg.teacher["warmup_teacher_temp"] if head_warmup_teacher_temp is None else head_warmup_teacher_temp
+        ),
+    )
+    head_teacher_temp_schedule = CosineScheduler(**teacher_temp)
     last_layer_lr_schedule = CosineScheduler(**lr)
 
     last_layer_lr_schedule.schedule[
@@ -109,6 +119,7 @@ def build_schedulers(cfg):
         wd_schedule,
         momentum_schedule,
         teacher_temp_schedule,
+        head_teacher_temp_schedule,
         last_layer_lr_schedule,
     )
 
@@ -164,6 +175,7 @@ def do_train(cfg, model, resume=False):
         wd_schedule,
         momentum_schedule,
         teacher_temp_schedule,
+        head_teacher_temp_schedule,
         last_layer_lr_schedule,
     ) = build_schedulers(cfg)
 
@@ -284,7 +296,12 @@ def do_train(cfg, model, resume=False):
         # compute losses
 
         optimizer.zero_grad(set_to_none=True)
-        loss_dict = model.forward_backward(data, teacher_temp=teacher_temp, centering=model.centering_at(iteration))
+        loss_dict = model.forward_backward(
+            data,
+            teacher_temp=teacher_temp,
+            head_teacher_temp=head_teacher_temp_schedule[iteration],
+            centering=model.centering_at(iteration),
+        )
 
         # clip gradients
 
