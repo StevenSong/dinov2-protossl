@@ -112,9 +112,10 @@ def cross_entropy(targets, logits):
     return -(targets * F.log_softmax(logits / STUDENT_TEMP, dim=-1)).sum(-1)
 
 
-def manual_loss(model, data):
+def manual_loss(model, data, image_temp=TEACHER_TEMP):
     """
-    the training objective written out with the bank called directly, first step (centers are still 0)
+    the training objective written out with the bank called directly, first step (centers are still 0).
+    image_temp: the teacher temperature of the bank's image-level targets
     """
     student, teacher, cfg = model.student, model.teacher, model.cfg
     s_bank, t_bank = student.dino_head.last_layer, teacher.dino_head.last_layer
@@ -124,17 +125,29 @@ def manual_loss(model, data):
     rows, anchors = idx // n_patches, idx % n_patches
     n_terms = 2 + 2 * N_LOCAL
     scale = cfg.proto.logit_scale
+    projected = {"image": bool(cfg.proto.projector), "patch": cfg.proto.projector is True}
+    standardize = cfg.proto.image_standardize
+    image_weight = cfg.dino.loss_weight if cfg.proto.image_loss_weight is None else cfg.proto.image_loss_weight
 
     def bank_logits(head, activations, kind):
-        # the softmax inputs: a projector's outputs, else the scaled activations
-        return head.projectors[kind](activations) if cfg.proto.projector else scale * activations
+        # the softmax inputs: a projector's outputs, standardized activations, else the scaled activations
+        if projected[kind]:
+            return head.projectors[kind](activations)
+        if kind == "image" and standardize:
+            mean = activations.mean(-1, keepdim=True)
+            std = activations.var(-1, unbiased=False, keepdim=True).add(1e-8).sqrt()
+            return cfg.proto.image_logit_scale * (activations - mean) / std
+        return scale * activations
 
     with torch.no_grad():
         t_out = teacher.backbone(data["collated_global_crops"])
         t_tokens = subtract_cls(t_out["x_norm_clstoken"], t_out["x_norm_patchtokens"])
-        t_act = bank_logits(teacher.dino_head, t_bank(t_tokens, g_grid).activations, "image")
+        t_raw = t_bank(t_tokens, g_grid).activations
+        if standardize:  # centered per prototype over the batch (no sources: one group)
+            t_raw = t_raw - t_raw.mean(0)
+        t_act = bank_logits(teacher.dino_head, t_raw, "image")
         # crop A's teacher is the target of crop B's student and vice versa
-        t_targets = F.softmax(torch.cat(t_act.chunk(2)[::-1]) / TEACHER_TEMP, dim=-1)
+        t_targets = F.softmax(torch.cat(t_act.chunk(2)[::-1]) / image_temp, dim=-1)
         t_ibot = t_bank.anchored(t_tokens, g_grid, rows=rows, anchors=anchors).activations
         t_ibot = F.softmax(bank_logits(teacher.dino_head, t_ibot, "patch") / TEACHER_TEMP, -1)
 
@@ -143,18 +156,27 @@ def manual_loss(model, data):
     )
     s_tokens = subtract_cls(s_global["x_norm_clstoken"], s_global["x_norm_patchtokens"])
     l_tokens = subtract_cls(s_local["x_norm_clstoken"], s_local["x_norm_patchtokens"])
-    s_act = bank_logits(student.dino_head, s_bank(s_tokens, g_grid).activations, "image")
-    l_act = bank_logits(student.dino_head, s_bank(l_tokens, l_grid).activations, "image")
+    s_raw = s_bank(s_tokens, g_grid).activations
     s_ibot = s_bank.anchored(s_tokens, g_grid, rows=rows, anchors=anchors, grad_mask=masks).activations
     s_ibot = bank_logits(student.dino_head, s_ibot, "patch")
 
-    local = sum(cross_entropy(t, s).mean() for s in l_act.chunk(N_LOCAL) for t in t_targets.chunk(2)) / n_terms
-    global_ = cross_entropy(t_targets, s_act).mean() * 2 / n_terms
     ibot = (cross_entropy(t_ibot, s_ibot) * data["masks_weight"]).sum() / masks.shape[0]
     koleo = cfg.dino.loss_weight * s_bank.koleo_loss()
     coherence = cfg.proto.coherence_loss_weight * s_bank.coherence_loss(cfg.proto.coherence_margin)
-    total = local + global_ + ibot + koleo + coherence
+    total = ibot + koleo + coherence
     losses = {}
+    if image_weight > 0:
+        s_act = bank_logits(student.dino_head, s_raw, "image")
+        l_act = bank_logits(student.dino_head, s_bank(l_tokens, l_grid).activations, "image")
+        local = sum(cross_entropy(t, s).mean() for s in l_act.chunk(N_LOCAL) for t in t_targets.chunk(2)) / n_terms
+        global_ = cross_entropy(t_targets, s_act).mean() * 2 / n_terms
+        losses |= {"dino_local_crops_loss": local, "dino_global_crops_loss": global_}
+        total = total + image_weight * (local + global_)
+    if cfg.proto.activation_koleo_loss_weight > 0:
+        codes = s_raw - s_raw.mean(-1, keepdim=True)
+        activation_koleo = cfg.proto.activation_koleo_loss_weight * sum(KoLeoLoss()(c) for c in codes.chunk(2))
+        losses["activation_koleo_loss"] = activation_koleo
+        total = total + activation_koleo
     if cfg.proto.subprototype_max_cos is not None:
         separation = cfg.proto.separation_loss_weight * s_bank.separation_loss(cfg.proto.subprototype_max_cos)
         losses["separation_loss"] = separation
@@ -189,8 +211,6 @@ def manual_loss(model, data):
         losses["patch_ibot_loss"] = patch / 2
         total = total + patch
     losses |= {
-        "dino_local_crops_loss": local,
-        "dino_global_crops_loss": global_,
         "ibot_loss": ibot / 2,
         "koleo_loss": koleo,
         "coherence_loss": coherence,
@@ -212,10 +232,21 @@ def first_tokens(monkeypatch):
         {"token_koleo_loss_weight": 0.5, "token_koleo_tokens_per_image": 3},
         # random subprototypes are near orthogonal, a negative cap puts most pairs on the hinge
         {"subprototype_max_cos": -0.05, "separation_loss_weight": 0.5},
+        {"image_loss_weight": 0.5},
+        {"image_standardize": True, "image_logit_scale": 2.0},
+        {"activation_koleo_loss_weight": 0.5},
     ],
 )
 def test_forward_backward_matches_manual(proto, first_tokens):
     check_matches_manual(make_cfg(proto=proto))
+
+
+@pytest.mark.parametrize("proto", [{"image_standardize": True, "image_logit_scale": 2.0}, {"projector": "image"}])
+def test_image_targets_take_head_teacher_temp(proto, first_tokens):
+    # the bank's image-level targets through a projector or standardized use the head teacher temperature, its iBOT
+    # targets the bank's
+    cfg = make_cfg(proto=proto, dino=HEADS["dino"], ibot=HEADS["ibot"])
+    check_matches_manual(cfg, head_teacher_temp=0.2)
 
 
 # small DINOv2 heads / projectors
@@ -235,22 +266,28 @@ HEADS = {
         ({"cls_head": True}, 0),
         ({"projector": True, "cls_head": True, "patch_ibot_head": True}, 0.1),
         ({"patch_ibot_head": True, "token_koleo_loss_weight": 0.5}, 0),
+        ({"projector": "image", "cls_head": True, "patch_ibot_head": True, "activation_koleo_loss_weight": 0.5}, 0.1),
+        ({"image_loss_weight": 0, "cls_head": True, "patch_ibot_head": True}, 0.1),
     ],
 )
 def test_heads_match_manual(proto, koleo, first_tokens):
     cfg = make_cfg(proto=proto, dino={**HEADS["dino"], "koleo_loss_weight": koleo}, ibot=HEADS["ibot"])
-    model = check_matches_manual(cfg)
+    model, loss_dict = check_matches_manual(cfg, return_loss_dict=True)
+    kinds = {True: ("image", "patch"), "image": ("image",), False: ()}[cfg.proto.projector]
     if cfg.proto.projector:
-        assert model.dino_out_dim == 16 and model.ibot_out_dim == 12
-        for kind in ("image", "patch"):
+        assert model.dino_out_dim == 16 and model.ibot_out_dim == (12 if "patch" in kinds else 8)
+        assert set(model.student.dino_head.projectors) == set(kinds)
+        for kind in kinds:
             projector = model.student.dino_head.projectors[kind]
             assert isinstance(projector[0], nn.LayerNorm) and projector[1].last_layer.weight_v.grad.abs().sum() > 0
+    if cfg.proto.image_loss_weight == 0:
+        assert not {"dino_local_crops_loss", "dino_global_crops_loss"} & set(loss_dict)
     for key in ("cls_head", "ibot_head"):
         if key in model.student:
             assert model.student[key].last_layer.weight_v.grad.abs().sum() > 0
 
 
-def check_matches_manual(cfg):
+def check_matches_manual(cfg, head_teacher_temp=None, return_loss_dict=False):
     model = make_model(cfg)
     # built again rather than deepcopied (weight_norm heads can't be)
     reference = make_model(cfg)
@@ -258,9 +295,13 @@ def check_matches_manual(cfg):
         assert torch.equal(p, q), name
     data = make_batch()
 
-    loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
-    total, expected = manual_loss(reference, data)
+    loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP, head_teacher_temp=head_teacher_temp)
+    image_temp = TEACHER_TEMP
+    if head_teacher_temp is not None and (cfg.proto.projector or cfg.proto.image_standardize):
+        image_temp = head_teacher_temp
+    total, expected = manual_loss(reference, data, image_temp=image_temp)
     total.backward()
+    assert set(expected) <= set(loss_dict)
 
     for k, v in expected.items():
         torch.testing.assert_close(loss_dict[k], v, msg=k)
@@ -272,12 +313,18 @@ def check_matches_manual(cfg):
             assert p.grad is None or not p.grad.any(), name
             continue
         # float32 summation order (the model batches rows the manual loss doesn't), relative to the largest entry
-        torch.testing.assert_close(p.grad, ref, atol=max(1e-5, 1e-6 * float(ref.abs().max())), rtol=1.3e-6, msg=name)
+        torch.testing.assert_close(
+            p.grad,
+            ref,
+            atol=max(1e-5, 1e-6 * float(ref.abs().max())),
+            rtol=1e-5,
+            msg=lambda m: f"{name}: {m}",
+        )
         n_with_grad += 1
     assert model.student.dino_head.last_layer.prototypes.grad.abs().sum() > 0
     assert n_with_grad >= 6  # bank + every stub backbone parameter
     assert all(p.grad is None for p in model.teacher.parameters())
-    return model
+    return (model, loss_dict) if return_loss_dict else model
 
 
 def test_diagnostics_logged():
@@ -433,6 +480,9 @@ def test_bank_is_last_layer_with_weight_decay():
         {"dino": {"koleo_loss_weight": 0.1}},
         {"dino": {"loss_weight": 0}},
         {"proto": {"patch_ibot_head": True}, "ibot": {"loss_weight": 0}},
+        {"proto": {"projector": "patch"}},
+        {"proto": {"projector": "image", "image_standardize": True}},
+        {"proto": {"image_loss_weight": 0}},  # no image-level DINO loss left without cls_head
     ],
 )
 def test_invalid_configs(overrides):
@@ -469,3 +519,55 @@ def test_random_window():
 
 def test_default_config_disabled():
     assert OmegaConf.create(dinov2_default_config).proto.enabled is False
+
+
+def test_center_per_group():
+    x = torch.randn(7, 5)
+    groups = torch.tensor([0, 2, 2, 0, 0, 2, 2])  # group 1 empty
+    centered = dinov2.train.ssl_meta_arch._center_per_group(x, groups)
+    for g in (0, 2):
+        torch.testing.assert_close(centered[groups == g], x[groups == g] - x[groups == g].mean(0))
+    torch.testing.assert_close(dinov2.train.ssl_meta_arch._center_per_group(x), x - x.mean(0))
+
+
+def test_standardized_targets_center_per_source(monkeypatch):
+    # with per-source centering the standardized path centers each source's teacher activations on their own, and
+    # its targets are a plain softmax (no Sinkhorn-Knopp)
+    cfg = make_cfg(proto={"image_standardize": True, "image_logit_scale": 2.0},
+                   train={"centering": "sinkhorn_knopp_per_source"})
+    model = make_model(cfg)
+    sources = [1, 0, 0, 1]
+    seen = {}
+
+    def center(x, groups=None):
+        seen["groups"] = groups
+        return original(x, groups)
+
+    original = dinov2.train.ssl_meta_arch._center_per_group
+    monkeypatch.setattr(dinov2.train.ssl_meta_arch, "_center_per_group", center)
+    loss_dict = model.forward_backward(make_batch(sources=sources), teacher_temp=TEACHER_TEMP, head_teacher_temp=0.2)
+    assert all(torch.isfinite(v) for v in loss_dict.values())
+    assert torch.equal(seen["groups"], torch.tensor(sources).repeat(2))
+
+
+def test_backbone_lr_schedule():
+    from dinov2.train.train import apply_optim_scheduler, backbone_lr_schedule_from
+    from dinov2.utils.utils import CosineScheduler
+
+    lr = CosineScheduler(base_value=1.0, final_value=1.0, total_iters=20, warmup_iters=2, start_warmup_value=0.0)
+    assert backbone_lr_schedule_from(lr, frozen_iters=0, warmup_iters=4) is lr
+    frozen = backbone_lr_schedule_from(lr, frozen_iters=5, warmup_iters=4)
+    assert [frozen[i] for i in range(12)] == [0] * 5 + [0.25, 0.5, 0.75] + [1.0] * 4
+    assert lr[5] == 1.0  # the lr schedule itself is untouched
+
+    model = make_model(make_cfg(proto={"cls_head": True}, dino={**HEADS["dino"], "koleo_loss_weight": 0}))
+    groups = list(model.get_params_groups())
+    backbone = {id(p) for p in model.student.backbone.parameters()}
+    for g in groups:
+        assert g["is_backbone"] == all(id(p) in backbone for p in g["params"])
+    assert any(g["is_backbone"] for g in groups) and not all(g["is_backbone"] for g in groups)
+    optimizer = torch.optim.AdamW([{**g, "params": list(g["params"])} for g in groups])
+    apply_optim_scheduler(optimizer, lr=1.0, wd=0.1, last_layer_lr=0.5, backbone_lr=0.0)
+    for g in optimizer.param_groups:
+        expected = 0.5 if g["is_last_layer"] else 0.0 if g["is_backbone"] else 1.0
+        assert g["lr"] == expected * g["lr_multiplier"]

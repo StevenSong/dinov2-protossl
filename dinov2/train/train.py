@@ -4,6 +4,7 @@
 # found in the LICENSE file in the root directory of this source tree.
 
 import argparse
+import copy
 import json
 import logging
 import math
@@ -11,6 +12,7 @@ import os
 from functools import partial
 
 from fvcore.common.checkpoint import PeriodicCheckpointer
+import numpy as np
 import torch
 
 from dinov2.data import SamplerType, make_data_loader, make_dataset
@@ -111,6 +113,11 @@ def build_schedulers(cfg):
     last_layer_lr_schedule.schedule[
         : cfg.optim["freeze_last_layer_epochs"] * OFFICIAL_EPOCH_LENGTH
     ] = 0  # mimicking the original schedules
+    backbone_lr_schedule = backbone_lr_schedule_from(
+        lr_schedule,
+        frozen_iters=cfg.optim["freeze_backbone_epochs"] * OFFICIAL_EPOCH_LENGTH,
+        warmup_iters=cfg.optim["warmup_epochs"] * OFFICIAL_EPOCH_LENGTH,
+    )
 
     logger.info("Schedulers ready.")
 
@@ -121,16 +128,38 @@ def build_schedulers(cfg):
         teacher_temp_schedule,
         head_teacher_temp_schedule,
         last_layer_lr_schedule,
+        backbone_lr_schedule,
     )
 
 
-def apply_optim_scheduler(optimizer, lr, wd, last_layer_lr):
+def backbone_lr_schedule_from(lr_schedule, *, frozen_iters, warmup_iters):
+    """
+    ProtoSSL (ProtoViT's warm stage): the student backbone's lr, 0 for frozen_iters, then ramped linearly over
+    warmup_iters back to lr_schedule (a copy of it, the same object when frozen_iters is 0)
+    """
+    if frozen_iters <= 0:
+        return lr_schedule
+    out = copy.deepcopy(lr_schedule)
+    schedule = out.schedule
+    frozen_iters = min(frozen_iters, len(schedule))
+    schedule[:frozen_iters] = 0
+    ramp = np.arange(1, len(schedule) - frozen_iters + 1) / max(warmup_iters, 1)
+    schedule[frozen_iters:] *= np.minimum(ramp, 1.0)
+    return out
+
+
+def apply_optim_scheduler(optimizer, lr, wd, last_layer_lr, backbone_lr=None):
     for param_group in optimizer.param_groups:
         is_last_layer = param_group["is_last_layer"]
         lr_multiplier = param_group["lr_multiplier"]
         wd_multiplier = param_group["wd_multiplier"]
         param_group["weight_decay"] = wd * wd_multiplier
-        param_group["lr"] = (last_layer_lr if is_last_layer else lr) * lr_multiplier
+        group_lr = lr
+        if is_last_layer:
+            group_lr = last_layer_lr
+        elif backbone_lr is not None and param_group.get("is_backbone", False):
+            group_lr = backbone_lr
+        param_group["lr"] = group_lr * lr_multiplier
 
 
 def do_test(cfg, model, iteration):
@@ -177,6 +206,7 @@ def do_train(cfg, model, resume=False):
         teacher_temp_schedule,
         head_teacher_temp_schedule,
         last_layer_lr_schedule,
+        backbone_lr_schedule,
     ) = build_schedulers(cfg)
 
     # checkpointer
@@ -291,7 +321,8 @@ def do_train(cfg, model, resume=False):
         mom = momentum_schedule[iteration]
         teacher_temp = teacher_temp_schedule[iteration]
         last_layer_lr = last_layer_lr_schedule[iteration]
-        apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
+        backbone_lr = backbone_lr_schedule[iteration]
+        apply_optim_scheduler(optimizer, lr, wd, last_layer_lr, backbone_lr)
 
         # compute losses
 
@@ -338,6 +369,8 @@ def do_train(cfg, model, resume=False):
         metric_logger.update(wd=wd)
         metric_logger.update(mom=mom)
         metric_logger.update(last_layer_lr=last_layer_lr)
+        if cfg.optim.freeze_backbone_epochs > 0:
+            metric_logger.update(backbone_lr=backbone_lr)
         metric_logger.update(current_batch_size=current_batch_size)
         metric_logger.update(total_loss=losses_reduced, **loss_dict_reduced)
 

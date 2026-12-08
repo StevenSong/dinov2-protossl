@@ -8,12 +8,13 @@ import logging
 import random
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from torch.distributed.fsdp._traversal_utils import _get_fsdp_states
 
 from dinov2.loss import DINOLoss, iBOTPatchLoss, KoLeoLoss
-from dinov2.loss.sinkhorn_knopp import sinkhorn_knopp
+from dinov2.loss.sinkhorn_knopp import _all_reduce, sinkhorn_knopp
 from dinov2.models import build_model_from_cfg
 from dinov2.layers import DINOHead
 from dinov2.utils.utils import has_batchnorms, load_backbone_weights
@@ -47,6 +48,21 @@ def _random_window(tokens, grid_size, window_size):
     return tokens.unflatten(1, (h, w))[:, top : top + wh, left : left + ww].flatten(1, 2)
 
 
+def _center_per_group(x, groups=None):
+    """
+    (R, P) -> (R, P) float, each row less the mean of its group's rows on every rank (groups (R,) integer ids, as
+    sinkhorn_knopp's; None = one group)
+    """
+    x = x.float()
+    if groups is None:
+        groups = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
+    local_max = groups.max().reshape(1) if groups.numel() else groups.new_zeros(1)
+    n_groups = int(_all_reduce(local_max, op=dist.ReduceOp.MAX)) + 1
+    one_hot = F.one_hot(groups, n_groups).to(x.dtype)  # (R, G)
+    sums, counts = _all_reduce(one_hot.T @ x), _all_reduce(one_hot.sum(0))
+    return x - (sums / counts.clamp_min(1)[:, None])[groups]
+
+
 def _sample_tokens(tokens, n):
     # (B, N, D) -> (B, n, D), n distinct random tokens of each image
     idx = torch.rand(tokens.shape[:2], device=tokens.device).argsort(dim=1)[:, :n]
@@ -76,11 +92,16 @@ class SSLMetaArch(nn.Module):
 
         self.embed_dim = embed_dim
         self.do_proto = cfg.proto.enabled
-        self.proto_projector = self.do_proto and cfg.proto.projector
+        if cfg.proto.projector not in (False, True, "image"):
+            raise ValueError(f"proto.projector must be false, true or image, got {cfg.proto.projector}")
+        # which paths of the bank go through a projector
+        self.proto_image_projector = self.do_proto and bool(cfg.proto.projector)
+        self.proto_patch_projector = self.do_proto and cfg.proto.projector is True
+        self.proto_projector = self.proto_image_projector or self.proto_patch_projector
         self.proto_cls_head = self.do_proto and cfg.proto.cls_head
         self.proto_patch_ibot_head = self.do_proto and cfg.proto.patch_ibot_head
         self.dino_out_dim = (
-            cfg.proto.n_prototypes if self.do_proto and not self.proto_projector else cfg.dino.head_n_prototypes
+            cfg.proto.n_prototypes if self.do_proto and not self.proto_image_projector else cfg.dino.head_n_prototypes
         )
 
         self.do_dino = cfg.dino.loss_weight > 0
@@ -98,6 +119,10 @@ class SSLMetaArch(nn.Module):
                 raise ValueError("proto.enabled has its own KoLeo (proto.*), set dino.koleo_loss_weight=0")
             if self.proto_patch_ibot_head and not self.do_ibot:
                 raise ValueError("proto.patch_ibot_head needs the iBOT loss (ibot.loss_weight > 0)")
+            if cfg.proto.image_standardize and self.proto_image_projector:
+                raise ValueError("proto.image_standardize replaces the image-level softmax inputs, not with a projector")
+            if cfg.proto.image_loss_weight == 0 and not self.proto_cls_head:
+                raise ValueError("proto.image_loss_weight=0 leaves no image-level DINO loss without proto.cls_head")
 
         logger.info("OPTIONS -- DINO")
         if self.do_dino:
@@ -135,6 +160,12 @@ class SSLMetaArch(nn.Module):
             self.proto_token_koleo_loss_weight = cfg.proto.token_koleo_loss_weight
             if self.proto_token_koleo_loss_weight > 0:
                 self.token_koleo_loss = KoLeoLoss()
+            self.proto_image_loss_weight = (
+                cfg.dino.loss_weight if cfg.proto.image_loss_weight is None else cfg.proto.image_loss_weight
+            )
+            self.proto_activation_koleo_loss_weight = cfg.proto.activation_koleo_loss_weight
+            if self.proto_activation_koleo_loss_weight > 0:
+                self.activation_koleo_loss = KoLeoLoss()
             projectors = None
             if self.proto_projector:
                 projectors = {
@@ -144,7 +175,11 @@ class SSLMetaArch(nn.Module):
                         bottleneck_dim=head_cfg.head_bottleneck_dim,
                         nlayers=head_cfg.head_nlayers,
                     )
-                    for kind, head_cfg in (("image", cfg.dino), ("patch", cfg.ibot))
+                    for kind, head_cfg, enabled in (
+                        ("image", cfg.dino, self.proto_image_projector),
+                        ("patch", cfg.ibot, self.proto_patch_projector),
+                    )
+                    if enabled
                 }
             dino_head = partial(
                 PrototypeHead,
@@ -193,8 +228,8 @@ class SSLMetaArch(nn.Module):
             assert max(cfg.ibot.mask_ratio_min_max) > 0, "please provide a positive mask ratio tuple for ibot"
             assert cfg.ibot.mask_sample_probability > 0, "please provide a positive mask probability for ibot"
             self.ibot_out_dim = cfg.ibot.head_n_prototypes if self.ibot_separate_head else self.dino_out_dim
-            if self.proto_projector:
-                self.ibot_out_dim = cfg.ibot.head_n_prototypes
+            if self.do_proto:
+                self.ibot_out_dim = cfg.ibot.head_n_prototypes if self.proto_patch_projector else cfg.proto.n_prototypes
             self.ibot_patch_loss = iBOTPatchLoss(self.ibot_out_dim)
             if self.ibot_separate_head:
                 logger.info(f"OPTIONS -- IBOT -- loss_weight: {cfg.ibot.loss_weight}")
@@ -249,6 +284,7 @@ class SSLMetaArch(nn.Module):
         n_masked_patches,
         n_masked_patches_tensor,
         teacher_temp,
+        image_teacher_temp=None,
         sources=None,
         masked_sources=None,
         centering=None,
@@ -257,9 +293,13 @@ class SSLMetaArch(nn.Module):
         centered and sharpened (or Sinkhorn-Knopp) teacher outputs: DINO targets (n_global_crops, B, out_dim) and iBOT
         targets for the masked patches (None if masked_teacher_patch_tokens_after_head is None). sources (rows of
         teacher_cls_tokens_after_head) and masked_sources (masked patches): source dataset ids, for
-        train.centering=sinkhorn_knopp_per_source only. centering: overrides train.centering (see centering_at)
+        train.centering=sinkhorn_knopp_per_source only. centering: overrides train.centering (see centering_at).
+        image_teacher_temp: the DINO targets' temperature, None = teacher_temp (ProtoSSL)
         """
         centering = centering or self.cfg.train.centering
+        ibot_teacher_temp = teacher_temp
+        if image_teacher_temp is not None:
+            teacher_temp = image_teacher_temp
         do_ibot = masked_teacher_patch_tokens_after_head is not None
         masked_teacher_ibot_softmaxed_centered = None
         if centering == "centering":
@@ -270,7 +310,7 @@ class SSLMetaArch(nn.Module):
             if do_ibot:
                 masked_teacher_patch_tokens_after_head = masked_teacher_patch_tokens_after_head.unsqueeze(0)
                 masked_teacher_ibot_softmaxed_centered = self.ibot_patch_loss.softmax_center_teacher(
-                    masked_teacher_patch_tokens_after_head[:, :n_masked_patches], teacher_temp=teacher_temp
+                    masked_teacher_patch_tokens_after_head[:, :n_masked_patches], teacher_temp=ibot_teacher_temp
                 )
                 masked_teacher_ibot_softmaxed_centered = masked_teacher_ibot_softmaxed_centered.squeeze(0)
                 self.ibot_patch_loss.update_center(masked_teacher_patch_tokens_after_head[:n_masked_patches])
@@ -283,7 +323,7 @@ class SSLMetaArch(nn.Module):
             if do_ibot:
                 masked_teacher_ibot_softmaxed_centered = self.ibot_patch_loss.sinkhorn_knopp_teacher(
                     masked_teacher_patch_tokens_after_head,
-                    teacher_temp=teacher_temp,
+                    teacher_temp=ibot_teacher_temp,
                     n_masked_patches_tensor=n_masked_patches_tensor,
                 )
 
@@ -297,7 +337,7 @@ class SSLMetaArch(nn.Module):
             ).view(n_global_crops, -1, *teacher_cls_tokens_after_head.shape[1:])
             if do_ibot:
                 masked_teacher_ibot_softmaxed_centered = sinkhorn_knopp(
-                    masked_teacher_patch_tokens_after_head, teacher_temp, groups=masked_sources
+                    masked_teacher_patch_tokens_after_head, ibot_teacher_temp, groups=masked_sources
                 )
 
         else:
@@ -535,6 +575,22 @@ class SSLMetaArch(nn.Module):
 
         patch_size = self.cfg.student.patch_size
         logit_scale = self.cfg.proto.logit_scale
+        standardize = self.cfg.proto.image_standardize
+        image_temp = head_teacher_temp if self.proto_image_projector or standardize else teacher_temp
+        # the bank's image-level loss and the student's image-level matching it needs (the activation KoLeo reads the
+        # global crops' activations)
+        image_loss = self.proto_image_loss_weight > 0
+        activation_koleo = self.proto_activation_koleo_loss_weight > 0
+
+        def softmax_inputs(out, name, kind):
+            # out[name] -> the softmax inputs: a projector's outputs, standardized activations, or scaled activations
+            if (kind == "image" and self.proto_image_projector) or (kind == "patch" and self.proto_patch_projector):
+                return out[name]
+            if kind == "image" and standardize:
+                # the activations' variance over the prototypes is ~1e-4 at init: LayerNorm's default eps would shrink it
+                return self.cfg.proto.image_logit_scale * F.layer_norm(out[name].float(), out[name].shape[-1:], eps=1e-8)
+            return logit_scale * out[name]
+
         global_grid = (global_crops.shape[-2] // patch_size, global_crops.shape[-1] // patch_size)
         local_grid = (local_crops.shape[-2] // patch_size, local_crops.shape[-1] // patch_size)
         # masked patch i of global crop row r is the anchor on both sides; teacher and student each pick their own
@@ -564,21 +620,28 @@ class SSLMetaArch(nn.Module):
             activations = {
                 k: logit_scale * teacher_head_out.get(f"{k}_activations", teacher_head_out[k]) for k in image_queries
             }
-            if not self.proto_projector:
-                teacher_head_out = {k: logit_scale * v for k, v in teacher_head_out.items()}
+            if standardize:
+                # centered per prototype first, so an activation profile every image shares is no target
+                teacher_head_out["global"] = _center_per_group(teacher_head_out["global"], global_sources)
             # chunked and cat'd in reverse so A is matched to B in the global crops dino loss
-            teacher_global = teacher_head_out["global"].chunk(n_global_crops)
+            teacher_global = softmax_inputs(teacher_head_out, "global", "image").chunk(n_global_crops)
+            teacher_global = torch.cat((teacher_global[1], teacher_global[0]))
             teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered = self.teacher_targets(
-                torch.cat((teacher_global[1], teacher_global[0])),
-                teacher_head_out.get("ibot"),
+                teacher_global,
+                softmax_inputs(teacher_head_out, "ibot", "patch") if do_ibot else None,
                 n_global_crops=n_global_crops,
                 n_masked_patches=n_masked_patches,
                 n_masked_patches_tensor=n_masked_patches_tensor,
                 teacher_temp=teacher_temp,
+                image_teacher_temp=image_temp,
                 sources=global_sources,
                 masked_sources=masked_sources,
                 centering=centering,
             )
+            if standardize:
+                teacher_dino_softmaxed_centered_list = F.softmax(teacher_global.float() / image_temp, dim=-1).view(
+                    n_global_crops, -1, teacher_global.shape[-1]
+                )
             if n_local_crops > 0:
                 gap = activations["global"] - activations["window"]  # (2B, P)
                 loss_dict["diag_window_gap_mean"] = gap.float().mean()
@@ -622,8 +685,8 @@ class SSLMetaArch(nn.Module):
         student_global_tokens = subtract_cls(
             student_global_out["x_norm_clstoken"], student_global_out["x_norm_patchtokens"]
         )
-        image_queries = {"global": (student_global_tokens, global_grid)}
-        if n_local_crops > 0:
+        image_queries = {"global": (student_global_tokens, global_grid)} if image_loss or activation_koleo else {}
+        if n_local_crops > 0 and image_loss:
             student_local_tokens = subtract_cls(
                 student_local_out["x_norm_clstoken"], student_local_out["x_norm_patchtokens"]
             )
@@ -639,29 +702,40 @@ class SSLMetaArch(nn.Module):
             coherence_margin=self.cfg.proto.coherence_margin,
             subprototype_max_cos=self.cfg.proto.subprototype_max_cos,
         )
-        # only the activations, not the bank losses and statistics; a projector's outputs aren't activations
-        if not self.proto_projector:
-            for k in (*image_queries, *(patch_queries or {})):
-                student_head_out[k] = logit_scale * student_head_out[k]
+        if activation_koleo:
+            # each image's code: its activations, centered over the prototypes (KoLeo L2-normalizes them)
+            codes = student_head_out.get("global_activations", student_head_out["global"]).float()
+            codes = codes - codes.mean(-1, keepdim=True)
+            activation_koleo_loss = self.proto_activation_koleo_loss_weight * sum(
+                self.activation_koleo_loss(crop) for crop in codes.chunk(n_global_crops)
+            )
+            loss_dict["activation_koleo_loss"] = activation_koleo_loss
+            loss_accumulator += activation_koleo_loss
+        # only the activations, not the bank losses and statistics
+        for k in image_queries:
+            student_head_out[k] = softmax_inputs(student_head_out, k, "image")
+        for k in patch_queries or {}:
+            student_head_out[k] = softmax_inputs(student_head_out, k, "patch")
 
-        if n_local_crops > 0:
+        if n_local_crops > 0 and image_loss:
             dino_local_crops_loss = self.dino_loss(
                 student_output_list=student_head_out["local"].chunk(n_local_crops),
                 teacher_out_softmaxed_centered_list=teacher_dino_softmaxed_centered_list,
             ) / (n_global_crops_loss_terms + n_local_crops_loss_terms)
             loss_dict["dino_local_crops_loss"] = dino_local_crops_loss
-            loss_accumulator += self.dino_loss_weight * dino_local_crops_loss
+            loss_accumulator += self.proto_image_loss_weight * dino_local_crops_loss
 
-        dino_global_crops_loss = (
-            self.dino_loss(
-                student_output_list=[student_head_out["global"]],
-                teacher_out_softmaxed_centered_list=[teacher_dino_softmaxed_centered_list.flatten(0, 1)],
+        if image_loss:
+            dino_global_crops_loss = (
+                self.dino_loss(
+                    student_output_list=[student_head_out["global"]],
+                    teacher_out_softmaxed_centered_list=[teacher_dino_softmaxed_centered_list.flatten(0, 1)],
+                )
+                * loss_scales
+                / (n_global_crops_loss_terms + n_local_crops_loss_terms)
             )
-            * loss_scales
-            / (n_global_crops_loss_terms + n_local_crops_loss_terms)
-        )
-        loss_dict["dino_global_crops_loss"] = dino_global_crops_loss
-        loss_accumulator += self.dino_loss_weight * dino_global_crops_loss
+            loss_dict["dino_global_crops_loss"] = dino_global_crops_loss
+            loss_accumulator += self.proto_image_loss_weight * dino_global_crops_loss
 
         koleo_loss = self.proto_koleo_loss_weight * student_head_out["koleo"]
         coherence_loss = self.proto_coherence_loss_weight * student_head_out["coherence"]
@@ -779,13 +853,18 @@ class SSLMetaArch(nn.Module):
         super().train()
         self.teacher.eval()
 
-    def get_maybe_fused_params_for_submodel(self, m):
+    def get_maybe_fused_params_for_submodel(self, m, is_backbone=False):
         params_groups = get_params_groups_with_decay(
             model=m,
             lr_decay_rate=self.cfg.optim.layerwise_decay,
             patch_embed_lr_mult=self.cfg.optim.patch_embed_lr_mult,
         )
-        fused_params_groups = fuse_params_groups(params_groups)
+        # the student backbone's groups take their own lr schedule (optim.freeze_backbone_epochs)
+        for g in params_groups:
+            g["is_backbone"] = is_backbone
+        fused_params_groups = fuse_params_groups(
+            params_groups, keys=("lr_multiplier", "wd_multiplier", "is_last_layer", "is_backbone")
+        )
         logger.info("fusing param groups")
 
         for g in fused_params_groups:
@@ -794,8 +873,8 @@ class SSLMetaArch(nn.Module):
 
     def get_params_groups(self):
         all_params_groups = []
-        for m in self.student.values():
-            all_params_groups += self.get_maybe_fused_params_for_submodel(m)
+        for k, m in self.student.items():
+            all_params_groups += self.get_maybe_fused_params_for_submodel(m, is_backbone=k == "backbone")
         return all_params_groups
 
     def prepare_for_distributed_training(self):

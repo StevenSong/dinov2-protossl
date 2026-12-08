@@ -14,8 +14,8 @@ class PrototypeHead(nn.Module):
     PrototypeBank as one FSDP unit. FSDP only gathers the sharded bank inside forward, so everything that uses it
     (matching, the bank regularizers, statistics) goes through forward. the bank is named last_layer so
     optim.freeze_last_layer_epochs freezes it like the last layer of the DINO head. projectors (training only, not
-    exported): {"image": DINOHead kwargs, "patch": DINOHead kwargs} without in_dim, heads on the image-level and the
-    anchored activations
+    exported): {"image": DINOHead kwargs, "patch": DINOHead kwargs} without in_dim (either may be left out), heads on
+    the image-level and the anchored activations
     """
 
     def __init__(
@@ -64,7 +64,8 @@ class PrototypeHead(nn.Module):
             rows[q] -> activations (Q, P), see PrototypeBank.anchored
         regularize: also return the "koleo" and "coherence" losses, "separation" if subprototype_max_cos is given, and
             the bank statistics (as "bank_<name>")
-        with projectors, out[name] is the projector's output and out[f"{name}_activations"] the activations
+        where its kind has a projector, out[name] is the projector's output and out[f"{name}_activations"] the
+            activations
         """
         bank = self.last_layer
         out = {name: bank(tokens, grid).activations for name, (tokens, grid) in image_queries.items()}
@@ -73,8 +74,9 @@ class PrototypeHead(nn.Module):
         if self.projectors is not None:
             kinds = {**{name: "image" for name in image_queries}, **{name: "patch" for name in patch_queries or {}}}
             for name, kind in kinds.items():
-                out[f"{name}_activations"] = out[name]
-                out[name] = self.projectors[kind](out[name])
+                if kind in self.projectors:
+                    out[f"{name}_activations"] = out[name]
+                    out[name] = self.projectors[kind](out[name])
         if regularize:
             out["koleo"] = bank.koleo_loss()
             out["coherence"] = bank.coherence_loss(coherence_margin)

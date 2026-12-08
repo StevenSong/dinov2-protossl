@@ -97,15 +97,31 @@ proto:
   # projector: the bank's activations go through a DINO-head-shaped MLP before the DINO softmax (dino.head_*), the
   # iBOT activations through their own (ibot.head_*), so the prototypes are a code the projector reads, not the
   # softmax classes. a projector first standardizes each image's activations over the prototypes (LayerNorm without
-  # parameters). their targets use train.centering; proto.logit_scale is then unused
+  # parameters). their targets use train.centering; proto.logit_scale is then unused on that path. "image": the
+  # image-level activations only, iBOT reads the bank's activations directly
   projector: false
+  # weight of the bank's image-level DINO loss (local and global crops), null = dino.loss_weight. 0 = none: the bank
+  # trains through iBOT and its regularizers only, and the image-level DINO loss is cls_head's
+  image_loss_weight: null
+  # the bank's image-level targets read the whole activation vector rather than its top few prototypes: the teacher's
+  # activations are centered per prototype over the batch (per source with train.centering=
+  # sinkhorn_knopp_per_source, else over the whole batch; no Sinkhorn-Knopp), the teacher's and the student's
+  # standardized over the prototypes per image and multiplied by image_logit_scale (in place of logit_scale), then
+  # softmaxed at the head teacher temperature and the student temperature. at a high temperature the cross-entropy
+  # matches the standardized vectors (Hinton et al. 2015's logit matching). not with a projector on that path
+  image_standardize: false
+  image_logit_scale: 1.0
+  # KoLeo on the student's global-crop activation vectors (centered over the prototypes per image, so standardized
+  # before KoLeo's L2 normalization), per crop as DINOv2's CLS KoLeo: spreads the images' codes. 0 = off
+  activation_koleo_loss_weight: 0.0
   # cls_head: DINOv2's DINO head (dino.head_*) on the CLS token next to the bank, with DINOv2's CLS KoLeo
   # (dino.koleo_loss_weight). both standard heads use softmax centering, as DINOv2's defaults
   cls_head: false
   # patch_ibot_head: DINOv2's iBOT head (ibot.head_*) on the masked patch tokens next to the bank's iBOT
   patch_ibot_head: false
-  # teacher temperatures of cls_head's and patch_ibot_head's targets, warmed up over teacher.warmup_teacher_temp_epochs
-  # as the bank's: without a projector the bank's targets want a far lower temperature than DINOv2's heads.
+  # teacher temperatures of cls_head's and patch_ibot_head's targets, and of the bank's image-level targets when they
+  # come through a projector or image_standardize, warmed up over teacher.warmup_teacher_temp_epochs as the bank's:
+  # without a projector the bank's targets want a far lower temperature than DINOv2's heads.
   # null = teacher.warmup_teacher_temp / teacher.teacher_temp
   head_warmup_teacher_temp: null
   head_teacher_temp: null
@@ -159,6 +175,9 @@ optim:
   min_lr: 1.0e-06
   clip_grad: 3.0
   freeze_last_layer_epochs: 1
+  # ProtoSSL (ProtoViT's warm stage): the student backbone's lr is 0 for this many epochs while the heads and the bank
+  # train, then warms up again over warmup_epochs to the lr schedule. 0 = off
+  freeze_backbone_epochs: 0
   scaling_rule: sqrt_wrt_1024
   patch_embed_lr_mult: 0.2
   layerwise_decay: 0.9
