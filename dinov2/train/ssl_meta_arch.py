@@ -64,6 +64,25 @@ def _center_per_group(x, groups=None):
     return x - (sums / counts.clamp_min(1)[:, None])[groups]
 
 
+def _correlation_loss(student_output_list, teacher_out_softmaxed_centered_list):
+    """
+    DINOLoss.forward (and its argument names) with 1 - the mean product of per-row standardized vectors (their
+    correlation) in place of the cross-entropy: summed over every (student, teacher) pair of the lists, averaged
+    over rows
+    """
+    total_loss = 0
+    for s in student_output_list:
+        for t in teacher_out_softmaxed_centered_list:
+            total_loss += (1 - (s.float() * t.float()).mean(-1)).mean()
+    return total_loss
+
+
+def _standardize(x):
+    # over the last dim: the activations' variance over the prototypes is ~1e-4 at init, LayerNorm's default eps
+    # would shrink it
+    return F.layer_norm(x.float(), x.shape[-1:], eps=1e-8)
+
+
 @torch.no_grad()
 def _temperature_for_entropy(logits, target_entropy, n_iterations=40, low=1e-4, high=1e4):
     """
@@ -145,6 +164,12 @@ class SSLMetaArch(nn.Module):
                 raise ValueError("proto.patch_ibot_head needs the iBOT loss (ibot.loss_weight > 0)")
             if cfg.proto.image_standardize and self.proto_image_projector:
                 raise ValueError("proto.image_standardize replaces the image-level softmax inputs, not with a projector")
+            if cfg.proto.image_loss not in ("cross_entropy", "correlation"):
+                raise ValueError(f"proto.image_loss must be cross_entropy or correlation, got {cfg.proto.image_loss}")
+            if cfg.proto.image_loss == "correlation" and not cfg.proto.image_standardize:
+                raise ValueError("proto.image_loss=correlation compares standardized vectors: set proto.image_standardize")
+            if cfg.proto.image_loss == "correlation" and cfg.proto.image_target_entropy is not None:
+                raise ValueError("proto.image_target_entropy sets a softmax temperature, not with image_loss=correlation")
             if cfg.proto.image_loss_weight == 0 and not self.proto_cls_head:
                 raise ValueError("proto.image_loss_weight=0 leaves no image-level DINO loss without proto.cls_head")
 
@@ -605,6 +630,8 @@ class SSLMetaArch(nn.Module):
         # with target_entropy, the student's image-level logits are multiplied by this, so its softmax temperature is
         # the DINO loss's student temperature x image_temp / its teacher temperature
         student_image_factor = 1.0
+        correlation = standardize and self.cfg.proto.image_loss == "correlation"
+        image_loss_fn = _correlation_loss if correlation else self.dino_loss
         # the bank's image-level loss and the student's image-level matching it needs (the activation KoLeo reads the
         # global crops' activations)
         image_loss = self.proto_image_loss_weight > 0
@@ -615,8 +642,9 @@ class SSLMetaArch(nn.Module):
             if (kind == "image" and self.proto_image_projector) or (kind == "patch" and self.proto_patch_projector):
                 return out[name]
             if kind == "image" and standardize:
-                # the activations' variance over the prototypes is ~1e-4 at init: LayerNorm's default eps would shrink it
-                z = F.layer_norm(out[name].float(), out[name].shape[-1:], eps=1e-8)
+                z = _standardize(out[name])
+                if correlation:  # compared as they are, no softmax
+                    return z
                 # student_image_factor is read when called: 1 for the teacher, set before the student's logits
                 return self.cfg.proto.image_logit_scale * student_image_factor * z
             return logit_scale * out[name]
@@ -668,7 +696,12 @@ class SSLMetaArch(nn.Module):
                 masked_sources=masked_sources,
                 centering=centering,
             )
-            if standardize:
+            if correlation:
+                # the teacher's standardized vectors are the targets
+                teacher_dino_softmaxed_centered_list = teacher_global.float().view(
+                    n_global_crops, -1, teacher_global.shape[-1]
+                )
+            elif standardize:
                 temp = image_temp
                 if target_entropy is not None:
                     temp = _temperature_for_entropy(teacher_global, target_entropy)
@@ -684,12 +717,13 @@ class SSLMetaArch(nn.Module):
                 gap = activations["global"] - activations["window"]  # (2B, P)
                 loss_dict["diag_window_gap_mean"] = gap.float().mean()
                 loss_dict["diag_window_gap_std"] = gap.float().std(dim=-1).mean()  # softmax ignores a uniform shift
-            target_mean = teacher_dino_softmaxed_centered_list.flatten(0, 1).float().mean(dim=0)
-            loss_dict["diag_teacher_perplexity"] = torch.special.entr(target_mean).sum().exp()
-            # per-image target entropy: ln(P) when every target is uniform even if the batch mean is too
-            loss_dict["diag_teacher_entropy"] = (
-                torch.special.entr(teacher_dino_softmaxed_centered_list.float()).sum(-1).mean()
-            )
+            if not correlation:  # the targets are distributions
+                target_mean = teacher_dino_softmaxed_centered_list.flatten(0, 1).float().mean(dim=0)
+                loss_dict["diag_teacher_perplexity"] = torch.special.entr(target_mean).sum().exp()
+                # per-image target entropy: ln(P) when every target is uniform even if the batch mean is too
+                loss_dict["diag_teacher_entropy"] = (
+                    torch.special.entr(teacher_dino_softmaxed_centered_list.float()).sum(-1).mean()
+                )
             # length of the mean normalized teacher token of an image: -> 1 as the backbone maps all its tokens to one
             loss_dict["diag_token_alignment"] = F.normalize(teacher_tokens.float(), dim=-1).mean(1).norm(dim=-1).mean()
             # distinct most-activated prototypes over the batch's global crops: with a projector nothing balances them
@@ -756,7 +790,7 @@ class SSLMetaArch(nn.Module):
             student_head_out[k] = softmax_inputs(student_head_out, k, "patch")
 
         if n_local_crops > 0 and image_loss:
-            dino_local_crops_loss = self.dino_loss(
+            dino_local_crops_loss = image_loss_fn(
                 student_output_list=student_head_out["local"].chunk(n_local_crops),
                 teacher_out_softmaxed_centered_list=teacher_dino_softmaxed_centered_list,
             ) / (n_global_crops_loss_terms + n_local_crops_loss_terms)
@@ -765,7 +799,7 @@ class SSLMetaArch(nn.Module):
 
         if image_loss:
             dino_global_crops_loss = (
-                self.dino_loss(
+                image_loss_fn(
                     student_output_list=[student_head_out["global"]],
                     teacher_out_softmaxed_centered_list=[teacher_dino_softmaxed_centered_list.flatten(0, 1)],
                 )
@@ -774,6 +808,13 @@ class SSLMetaArch(nn.Module):
             )
             loss_dict["dino_global_crops_loss"] = dino_global_crops_loss
             loss_accumulator += self.proto_image_loss_weight * dino_global_crops_loss
+            if correlation:
+                # student-teacher correlation of the global crops' vectors (each crop against the other's teacher)
+                loss_dict["diag_image_correlation"] = (
+                    (student_head_out["global"].detach() * teacher_dino_softmaxed_centered_list.flatten(0, 1))
+                    .mean(-1)
+                    .mean()
+                )
 
         koleo_loss = self.proto_koleo_loss_weight * student_head_out["koleo"]
         coherence_loss = self.proto_coherence_loss_weight * student_head_out["coherence"]

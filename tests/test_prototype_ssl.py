@@ -127,6 +127,7 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
     scale = cfg.proto.logit_scale
     projected = {"image": bool(cfg.proto.projector), "patch": cfg.proto.projector is True}
     standardize = cfg.proto.image_standardize
+    correlation = standardize and cfg.proto.image_loss == "correlation"
     image_weight = cfg.dino.loss_weight if cfg.proto.image_loss_weight is None else cfg.proto.image_loss_weight
 
     def bank_logits(head, activations, kind):
@@ -136,7 +137,8 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
         if kind == "image" and standardize:
             mean = activations.mean(-1, keepdim=True)
             std = activations.var(-1, unbiased=False, keepdim=True).add(1e-8).sqrt()
-            return cfg.proto.image_logit_scale * (activations - mean) / std
+            z = (activations - mean) / std
+            return z if correlation else cfg.proto.image_logit_scale * z
         return scale * activations
 
     with torch.no_grad():
@@ -152,7 +154,9 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
             temp = dinov2.train.ssl_meta_arch._temperature_for_entropy(t_act, cfg.proto.image_target_entropy)
             student_factor, image_temp = image_temp / temp, temp
         # crop A's teacher is the target of crop B's student and vice versa
-        t_targets = F.softmax(torch.cat(t_act.chunk(2)[::-1]) / image_temp, dim=-1)
+        t_targets = torch.cat(t_act.chunk(2)[::-1])
+        if not correlation:
+            t_targets = F.softmax(t_targets / image_temp, dim=-1)
         t_ibot = t_bank.anchored(t_tokens, g_grid, rows=rows, anchors=anchors).activations
         t_ibot = F.softmax(bank_logits(teacher.dino_head, t_ibot, "patch") / TEACHER_TEMP, -1)
 
@@ -173,8 +177,10 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
     if image_weight > 0:
         s_act = student_factor * bank_logits(student.dino_head, s_raw, "image")
         l_act = student_factor * bank_logits(student.dino_head, s_bank(l_tokens, l_grid).activations, "image")
-        local = sum(cross_entropy(t, s).mean() for s in l_act.chunk(N_LOCAL) for t in t_targets.chunk(2)) / n_terms
-        global_ = cross_entropy(t_targets, s_act).mean() * 2 / n_terms
+        # per-row loss: the cross-entropy, or 1 - the correlation of standardized vectors
+        row_loss = (lambda t, s: 1 - (t * s).mean(-1)) if correlation else cross_entropy
+        local = sum(row_loss(t, s).mean() for s in l_act.chunk(N_LOCAL) for t in t_targets.chunk(2)) / n_terms
+        global_ = row_loss(t_targets, s_act).mean() * 2 / n_terms
         losses |= {"dino_local_crops_loss": local, "dino_global_crops_loss": global_}
         total = total + image_weight * (local + global_)
     if cfg.proto.activation_koleo_loss_weight > 0:
@@ -240,6 +246,9 @@ def first_tokens(monkeypatch):
         {"image_loss_weight": 0.5},
         {"image_standardize": True, "image_logit_scale": 2.0},
         {"image_standardize": True, "image_logit_scale": 2.0, "image_target_entropy": 1.2},
+        # image_logit_scale is unused
+        {"image_standardize": True, "image_logit_scale": 2.0, "image_loss": "correlation"},
+        {"image_standardize": True, "image_loss": "correlation", "image_loss_weight": 0.5},
         {"activation_koleo_loss_weight": 0.5},
     ],
 )
@@ -496,6 +505,9 @@ def test_bank_is_last_layer_with_weight_decay():
         {"proto": {"projector": "patch"}},
         {"proto": {"projector": "image", "image_standardize": True}},
         {"proto": {"image_loss_weight": 0}},  # no image-level DINO loss left without cls_head
+        {"proto": {"image_loss": "correlation"}},  # needs image_standardize
+        {"proto": {"image_loss": "mse", "image_standardize": True}},
+        {"proto": {"image_loss": "correlation", "image_standardize": True, "image_target_entropy": 1.0}},
     ],
 )
 def test_invalid_configs(overrides):
@@ -602,3 +614,22 @@ def test_target_entropy_logged():
     loss_dict = make_model(cfg).forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
     torch.testing.assert_close(loss_dict["diag_teacher_entropy"], torch.tensor(1.2), atol=1e-3, rtol=0)
     assert loss_dict["diag_image_teacher_temp"] > 0
+
+
+def test_correlation_diagnostics():
+    cfg = make_cfg(proto={"image_standardize": True, "image_loss": "correlation"})
+    loss_dict = make_model(cfg).forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
+    # no softmax targets: no entropy / perplexity, the student-teacher correlation instead
+    assert "diag_teacher_entropy" not in loss_dict and "diag_teacher_perplexity" not in loss_dict
+    assert -1 - 1e-5 <= loss_dict["diag_image_correlation"] <= 1 + 1e-5
+    assert all(torch.isfinite(v) for v in loss_dict.values())
+
+
+def test_correlation_loss():
+    # 1 - correlation: 0 for proportional vectors, 2 for opposite ones, = squared distance / (2 n) when standardized
+    z = dinov2.train.ssl_meta_arch._standardize(torch.randn(6, 10))
+    loss = dinov2.train.ssl_meta_arch._correlation_loss
+    torch.testing.assert_close(loss([z], [z]), torch.tensor(0.0), atol=1e-5, rtol=0)
+    torch.testing.assert_close(loss([z], [-z]), torch.tensor(2.0), atol=1e-5, rtol=0)
+    w = dinov2.train.ssl_meta_arch._standardize(torch.randn(6, 10))
+    torch.testing.assert_close(loss([z], [w]), ((z - w) ** 2).sum(-1).mean() / 20, atol=1e-5, rtol=0)

@@ -116,6 +116,11 @@ proto:
   # student / head teacher temperature ratio stays DINO's): the bank can't sharpen its targets by making a few
   # prototypes stand out, which a fixed temperature allows. image_logit_scale then cancels. null = fixed temperatures
   image_target_entropy: null
+  # the bank's image-level loss, with image_standardize: "cross_entropy" (DINO's, at the temperatures above) or
+  # "correlation", its high-temperature limit: 1 - the correlation of the student's and the teacher's standardized
+  # activation vectors (= their squared distance / (2 x n_prototypes)), summed over the same crop pairs as DINO's. it
+  # doesn't reward peaked vectors, which the cross-entropy does at a fixed temperature and at a fixed entropy
+  image_loss: cross_entropy
   # KoLeo on the student's global-crop activation vectors (centered over the prototypes per image, so standardized
   # before KoLeo's L2 normalization), per crop as DINOv2's CLS KoLeo: spreads the images' codes. 0 = off
   activation_koleo_loss_weight: 0.0
