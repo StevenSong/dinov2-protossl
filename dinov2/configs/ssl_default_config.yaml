@@ -111,6 +111,11 @@ proto:
   # matches the standardized vectors (Hinton et al. 2015's logit matching). not with a projector on that path
   image_standardize: false
   image_logit_scale: 1.0
+  # with image_standardize: each step's teacher temperature is set (bisection, over every rank's global crops) so the
+  # teacher targets' mean per-image entropy is this many nats, and the student's temperature moves with it (the
+  # student / head teacher temperature ratio stays DINO's): the bank can't sharpen its targets by making a few
+  # prototypes stand out, which a fixed temperature allows. image_logit_scale then cancels. null = fixed temperatures
+  image_target_entropy: null
   # KoLeo on the student's global-crop activation vectors (centered over the prototypes per image, so standardized
   # before KoLeo's L2 normalization), per crop as DINOv2's CLS KoLeo: spreads the images' codes. 0 = off
   activation_koleo_loss_weight: 0.0

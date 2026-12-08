@@ -5,6 +5,7 @@
 
 from functools import partial
 import logging
+import math
 import random
 
 import torch
@@ -61,6 +62,29 @@ def _center_per_group(x, groups=None):
     one_hot = F.one_hot(groups, n_groups).to(x.dtype)  # (R, G)
     sums, counts = _all_reduce(one_hot.T @ x), _all_reduce(one_hot.sum(0))
     return x - (sums / counts.clamp_min(1)[:, None])[groups]
+
+
+@torch.no_grad()
+def _temperature_for_entropy(logits, target_entropy, n_iterations=40, low=1e-4, high=1e4):
+    """
+    (R, P) logits -> the temperature T at which softmax(logits / T)'s mean per-row entropy over every rank's rows is
+    target_entropy nats (bisection in log T; the entropy rises with T), clipped to [low, high]
+    """
+    logits = logits.float()
+    n_rows = _all_reduce(logits.new_tensor(float(logits.shape[0])))
+
+    def mean_entropy(t):
+        p = F.softmax(logits / t, dim=-1)
+        return _all_reduce(torch.special.entr(p).sum()) / n_rows
+
+    log_low, log_high = math.log(low), math.log(high)
+    for _ in range(n_iterations):
+        mid = (log_low + log_high) / 2
+        if mean_entropy(math.exp(mid)) < target_entropy:
+            log_low = mid
+        else:
+            log_high = mid
+    return math.exp((log_low + log_high) / 2)
 
 
 def _sample_tokens(tokens, n):
@@ -577,6 +601,10 @@ class SSLMetaArch(nn.Module):
         logit_scale = self.cfg.proto.logit_scale
         standardize = self.cfg.proto.image_standardize
         image_temp = head_teacher_temp if self.proto_image_projector or standardize else teacher_temp
+        target_entropy = self.cfg.proto.image_target_entropy if standardize else None
+        # with target_entropy, the student's image-level logits are multiplied by this, so its softmax temperature is
+        # the DINO loss's student temperature x image_temp / its teacher temperature
+        student_image_factor = 1.0
         # the bank's image-level loss and the student's image-level matching it needs (the activation KoLeo reads the
         # global crops' activations)
         image_loss = self.proto_image_loss_weight > 0
@@ -588,7 +616,9 @@ class SSLMetaArch(nn.Module):
                 return out[name]
             if kind == "image" and standardize:
                 # the activations' variance over the prototypes is ~1e-4 at init: LayerNorm's default eps would shrink it
-                return self.cfg.proto.image_logit_scale * F.layer_norm(out[name].float(), out[name].shape[-1:], eps=1e-8)
+                z = F.layer_norm(out[name].float(), out[name].shape[-1:], eps=1e-8)
+                # student_image_factor is read when called: 1 for the teacher, set before the student's logits
+                return self.cfg.proto.image_logit_scale * student_image_factor * z
             return logit_scale * out[name]
 
         global_grid = (global_crops.shape[-2] // patch_size, global_crops.shape[-1] // patch_size)
@@ -639,7 +669,15 @@ class SSLMetaArch(nn.Module):
                 centering=centering,
             )
             if standardize:
-                teacher_dino_softmaxed_centered_list = F.softmax(teacher_global.float() / image_temp, dim=-1).view(
+                temp = image_temp
+                if target_entropy is not None:
+                    temp = _temperature_for_entropy(teacher_global, target_entropy)
+                    student_image_factor = image_temp / temp
+                    # in standardized units (image_logit_scale divided out)
+                    loss_dict["diag_image_teacher_temp"] = torch.tensor(
+                        temp / self.cfg.proto.image_logit_scale, device=device
+                    )
+                teacher_dino_softmaxed_centered_list = F.softmax(teacher_global.float() / temp, dim=-1).view(
                     n_global_crops, -1, teacher_global.shape[-1]
                 )
             if n_local_crops > 0:

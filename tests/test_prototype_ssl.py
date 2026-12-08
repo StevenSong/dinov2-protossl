@@ -146,6 +146,11 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
         if standardize:  # centered per prototype over the batch (no sources: one group)
             t_raw = t_raw - t_raw.mean(0)
         t_act = bank_logits(teacher.dino_head, t_raw, "image")
+        # the student's image-level logits are multiplied by this
+        student_factor = 1.0
+        if standardize and cfg.proto.image_target_entropy is not None:
+            temp = dinov2.train.ssl_meta_arch._temperature_for_entropy(t_act, cfg.proto.image_target_entropy)
+            student_factor, image_temp = image_temp / temp, temp
         # crop A's teacher is the target of crop B's student and vice versa
         t_targets = F.softmax(torch.cat(t_act.chunk(2)[::-1]) / image_temp, dim=-1)
         t_ibot = t_bank.anchored(t_tokens, g_grid, rows=rows, anchors=anchors).activations
@@ -166,8 +171,8 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
     total = ibot + koleo + coherence
     losses = {}
     if image_weight > 0:
-        s_act = bank_logits(student.dino_head, s_raw, "image")
-        l_act = bank_logits(student.dino_head, s_bank(l_tokens, l_grid).activations, "image")
+        s_act = student_factor * bank_logits(student.dino_head, s_raw, "image")
+        l_act = student_factor * bank_logits(student.dino_head, s_bank(l_tokens, l_grid).activations, "image")
         local = sum(cross_entropy(t, s).mean() for s in l_act.chunk(N_LOCAL) for t in t_targets.chunk(2)) / n_terms
         global_ = cross_entropy(t_targets, s_act).mean() * 2 / n_terms
         losses |= {"dino_local_crops_loss": local, "dino_global_crops_loss": global_}
@@ -234,6 +239,7 @@ def first_tokens(monkeypatch):
         {"subprototype_max_cos": -0.05, "separation_loss_weight": 0.5},
         {"image_loss_weight": 0.5},
         {"image_standardize": True, "image_logit_scale": 2.0},
+        {"image_standardize": True, "image_logit_scale": 2.0, "image_target_entropy": 1.2},
         {"activation_koleo_loss_weight": 0.5},
     ],
 )
@@ -241,7 +247,14 @@ def test_forward_backward_matches_manual(proto, first_tokens):
     check_matches_manual(make_cfg(proto=proto))
 
 
-@pytest.mark.parametrize("proto", [{"image_standardize": True, "image_logit_scale": 2.0}, {"projector": "image"}])
+@pytest.mark.parametrize(
+    "proto",
+    [
+        {"image_standardize": True, "image_logit_scale": 2.0},
+        {"image_standardize": True, "image_logit_scale": 2.0, "image_target_entropy": 1.2},
+        {"projector": "image"},
+    ],
+)
 def test_image_targets_take_head_teacher_temp(proto, first_tokens):
     # the bank's image-level targets through a projector or standardized use the head teacher temperature, its iBOT
     # targets the bank's
@@ -571,3 +584,21 @@ def test_backbone_lr_schedule():
     for g in optimizer.param_groups:
         expected = 0.5 if g["is_last_layer"] else 0.0 if g["is_backbone"] else 1.0
         assert g["lr"] == expected * g["lr_multiplier"]
+
+
+def test_temperature_for_entropy():
+    logits = 3 * torch.randn(10, 50)
+    for target in (0.5, 2.0, 3.5):
+        t = dinov2.train.ssl_meta_arch._temperature_for_entropy(logits, target)
+        entropy = torch.special.entr(F.softmax(logits / t, dim=-1)).sum(-1).mean()
+        torch.testing.assert_close(entropy, torch.tensor(target), atol=1e-4, rtol=0)
+        # the temperature scales with the logits, so their scale cancels
+        t2 = dinov2.train.ssl_meta_arch._temperature_for_entropy(5 * logits, target)
+        assert t2 == pytest.approx(5 * t, rel=1e-4)
+
+
+def test_target_entropy_logged():
+    cfg = make_cfg(proto={"image_standardize": True, "image_logit_scale": 2.0, "image_target_entropy": 1.2})
+    loss_dict = make_model(cfg).forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
+    torch.testing.assert_close(loss_dict["diag_teacher_entropy"], torch.tensor(1.2), atol=1e-3, rtol=0)
+    assert loss_dict["diag_image_teacher_temp"] > 0
