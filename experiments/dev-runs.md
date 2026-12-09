@@ -1,4 +1,4 @@
-# ProtoSSL dev runs, rounds 1-9 (2026-12-01 .. 12-09)
+# ProtoSSL dev runs, rounds 1-10 (2026-12-01 .. 12-09)
 
 Short single-GPU arms run from the dev container on GPU leases, plus the probes and checks around the two full runs
 (31321, 31391). They lived in the gitignored `temp/dev-runs/` and were deleted on 2026-12-09. The raw records were kept
@@ -175,6 +175,42 @@ Ranges are over checkpoints 1999-7999.
 - **Batch-size dependence:** with per-source SK at temp 0.01 x logit_scale 3.7, the per-image target entropy is set by
   the batch: 80 -> ~58 effective prototypes, 320 -> ~18, 640 -> ~11. Dev arms at 1x80 train ~3x softer image targets than
   the 1x4 full runs, so round 5-9 conclusions about image-level targets may not transfer to full scale.
+
+## Round 10: token rank (D1) and gradient density (D2) (`round10/`, code c710eea)
+
+Diagnostics only, no training. `round10/token_diag.py`: 832 random BRAX test images at 518, each model's
+preprocessing. Tokens = the bank's input (final-norm patch tokens minus CLS). pr = participation ratio,
+er = entropy effective rank.
+
+**D1 token rank:**
+
+| model | pooled tokens pr / er | within image pr | image cls+mean pr / er | token alignment |
+|---|---|---|---|---|
+| ImageNet init | 18.5 / 59.9 | 13.1 | 14.6 / 48.6 | 0.76 |
+| 31391 | 500.5 / 611.6 | 267.4 | 14.1 / 30.3 | 0.29 |
+| RAD-DINO | 106.3 / 248.4 | 26.3 | 87.7 / 201.0 | 0.69 |
+| SupProto 31564 (pre-push) | 9.5 / 26.7 | 3.0 | 10.0 / 21.8 | 0.98 |
+
+The "collapse lands on the tokens" hypothesis predicted 31391 below init and SupProto; it is the opposite. 31391's
+bank input is spread over hundreds of dimensions, even within one image. SupProto's is low-dimensional and nearly
+aligned within each image, and RAD-DINO's sits in between. 31391's image-level features don't gain rank over init.
+
+**D2 gradient density** (image-level bank loss, gradient w.r.t. the student tokens; teacher = center crop,
+student = random resized crop at scale 0.5-1; Sinkhorn-Knopp over 208 rows at 0.01 x 3.7, student temp 0.1;
+"uniform" = the same weight on every prototype, standing in for SupProto's class-connected BCE):
+
+| bank | loss | tokens holding 90% of grad mass | effective tokens | effective prototypes |
+|---|---|---|---|---|
+| 31391 | DINO cross-entropy | 9% | 5% | 36 |
+| 31391 | correlation | 67% | 49% | 1,291 |
+| 31391 | uniform | 71% | 50% | 2,048 |
+| SupProto | DINO cross-entropy | 6% | 3% | 21 |
+| SupProto | correlation | 61% | 51% | 1,251 |
+| SupProto | uniform | 69% | 65% | 2,058 |
+
+The sharp cross-entropy concentrates the backbone's gradient on ~5-9% of the tokens through ~20-36 prototypes, on
+either bank. The correlation loss is close to the dense readout. ("tokens with nonzero gradient" is ~0.9-1.0 for
+every loss: softmax gradients are never exactly zero, so that metric was dropped.)
 
 ## Gotchas found along the way
 
