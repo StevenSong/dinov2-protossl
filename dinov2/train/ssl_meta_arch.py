@@ -106,6 +106,15 @@ def _temperature_for_entropy(logits, target_entropy, n_iterations=40, low=1e-4, 
     return math.exp((log_low + log_high) / 2)
 
 
+def _scale_grad(x, scale):
+    # x, with the gradient that flows back through it multiplied by scale
+    if scale == 1:
+        return x
+    if scale == 0:
+        return x.detach()
+    return x.detach() + scale * (x - x.detach())
+
+
 def _sample_tokens(tokens, n):
     # (B, N, D) -> (B, n, D), n distinct random tokens of each image
     idx = torch.rand(tokens.shape[:2], device=tokens.device).argsort(dim=1)[:, :n]
@@ -172,6 +181,16 @@ class SSLMetaArch(nn.Module):
                 raise ValueError("proto.image_target_entropy sets a softmax temperature, not with image_loss=correlation")
             if cfg.proto.image_loss_weight == 0 and not self.proto_cls_head:
                 raise ValueError("proto.image_loss_weight=0 leaves no image-level DINO loss without proto.cls_head")
+            if cfg.proto.bank_ibot_loss_weight and not self.do_ibot:
+                raise ValueError("proto.bank_ibot_loss_weight needs the iBOT loss (ibot.loss_weight > 0)")
+            if cfg.proto.patch_loss not in ("cross_entropy", "correlation"):
+                raise ValueError(f"proto.patch_loss must be cross_entropy or correlation, got {cfg.proto.patch_loss}")
+            if cfg.proto.patch_loss == "correlation" and self.proto_patch_projector:
+                raise ValueError("proto.patch_loss=correlation compares the bank's activations, not with a projector")
+            if cfg.proto.backbone_grad_scale < 0:
+                raise ValueError(f"proto.backbone_grad_scale must be >= 0, got {cfg.proto.backbone_grad_scale}")
+            if cfg.proto.backbone_grad_scale == 0 and not (self.proto_cls_head or self.proto_patch_ibot_head):
+                raise ValueError("proto.backbone_grad_scale=0 needs proto.cls_head or proto.patch_ibot_head")
 
         logger.info("OPTIONS -- DINO")
         if self.do_dino:
@@ -211,6 +230,9 @@ class SSLMetaArch(nn.Module):
                 self.token_koleo_loss = KoLeoLoss()
             self.proto_image_loss_weight = (
                 cfg.dino.loss_weight if cfg.proto.image_loss_weight is None else cfg.proto.image_loss_weight
+            )
+            self.proto_bank_ibot_loss_weight = (
+                cfg.ibot.loss_weight if cfg.proto.bank_ibot_loss_weight is None else cfg.proto.bank_ibot_loss_weight
             )
             self.proto_activation_koleo_loss_weight = cfg.proto.activation_koleo_loss_weight
             if self.proto_activation_koleo_loss_weight > 0:
@@ -617,6 +639,9 @@ class SSLMetaArch(nn.Module):
         n_global_crops = 2
         n_local_crops = self.cfg.crops.local_crops_number
         do_ibot = self.do_ibot
+        # the bank's iBOT loss (patch_ibot_head's is separate)
+        bank_ibot = do_ibot and self.proto_bank_ibot_loss_weight > 0
+        patch_correlation = self.cfg.proto.patch_loss == "correlation"
         device = next(self.student.parameters()).device
 
         global_crops = images["collated_global_crops"].to(device, non_blocking=True)
@@ -651,6 +676,8 @@ class SSLMetaArch(nn.Module):
             # out[name] -> the softmax inputs: a projector's outputs, standardized activations, or scaled activations
             if (kind == "image" and self.proto_image_projector) or (kind == "patch" and self.proto_patch_projector):
                 return out[name]
+            if kind == "patch" and patch_correlation:  # the student's, compared as they are (the teacher's: see below)
+                return _standardize(out[name])
             if kind == "image" and standardize:
                 z = _standardize(out[name])
                 if correlation:  # compared as they are, no softmax
@@ -681,7 +708,7 @@ class SSLMetaArch(nn.Module):
             if n_local_crops > 0:
                 # max-pool bias diagnostic: the same teacher tokens, matched on a local-crop-sized window only
                 image_queries["window"] = (_random_window(teacher_tokens, global_grid, local_grid), local_grid)
-            patch_queries = {"ibot": (teacher_tokens, global_grid, ibot_rows, ibot_anchors, None)} if do_ibot else None
+            patch_queries = {"ibot": (teacher_tokens, global_grid, ibot_rows, ibot_anchors, None)} if bank_ibot else None
             teacher_head_out = self.teacher.dino_head(image_queries, patch_queries)
             # the bank's activations, scaled as before centering (without a projector), so the window gap is in logit
             # units too
@@ -696,7 +723,7 @@ class SSLMetaArch(nn.Module):
             teacher_global = torch.cat((teacher_global[1], teacher_global[0]))
             teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered = self.teacher_targets(
                 teacher_global,
-                softmax_inputs(teacher_head_out, "ibot", "patch") if do_ibot else None,
+                softmax_inputs(teacher_head_out, "ibot", "patch") if bank_ibot and not patch_correlation else None,
                 n_global_crops=n_global_crops,
                 n_masked_patches=n_masked_patches,
                 n_masked_patches_tensor=n_masked_patches_tensor,
@@ -706,6 +733,11 @@ class SSLMetaArch(nn.Module):
                 masked_sources=masked_sources,
                 centering=centering,
             )
+            if bank_ibot and patch_correlation:
+                # centered per prototype first (per source, as the image-level targets), then standardized
+                masked_teacher_ibot_softmaxed_centered = _standardize(
+                    _center_per_group(teacher_head_out["ibot"], masked_sources)
+                )
             if correlation:
                 # the teacher's standardized vectors are the targets
                 teacher_dino_softmaxed_centered_list = teacher_global.float().view(
@@ -767,16 +799,20 @@ class SSLMetaArch(nn.Module):
         student_global_tokens = subtract_cls(
             student_global_out["x_norm_clstoken"], student_global_out["x_norm_patchtokens"]
         )
-        image_queries = {"global": (student_global_tokens, global_grid)} if image_loss or activation_koleo else {}
+        # the tokens the bank matches: the gradient its losses send into the backbone is scaled (the token KoLeo reads
+        # student_global_tokens)
+        backbone_grad_scale = self.cfg.proto.backbone_grad_scale
+        bank_global_tokens = _scale_grad(student_global_tokens, backbone_grad_scale)
+        image_queries = {"global": (bank_global_tokens, global_grid)} if image_loss or activation_koleo else {}
         if n_local_crops > 0 and image_loss:
             student_local_tokens = subtract_cls(
                 student_local_out["x_norm_clstoken"], student_local_out["x_norm_patchtokens"]
             )
-            image_queries["local"] = (student_local_tokens, local_grid)
+            image_queries["local"] = (_scale_grad(student_local_tokens, backbone_grad_scale), local_grid)
         # subprototype terms landing on visible patches are searched but don't get gradient
         patch_queries = None
-        if do_ibot:
-            patch_queries = {"ibot": (student_global_tokens, global_grid, ibot_rows, ibot_anchors, masks)}
+        if bank_ibot:
+            patch_queries = {"ibot": (bank_global_tokens, global_grid, ibot_rows, ibot_anchors, masks)}
         student_head_out = self.student.dino_head(
             image_queries,
             patch_queries,
@@ -844,20 +880,23 @@ class SSLMetaArch(nn.Module):
             loss_accumulator += token_koleo_loss
         loss_dict.update({f"diag_{k}": v for k, v in student_head_out.items() if k.startswith("bank_")})
 
-        if do_ibot:
-            ibot_patch_loss = (
-                self.ibot_patch_loss.forward_masked(
+        if bank_ibot:
+            if patch_correlation:
+                # per masked patch 1 - the correlation, weighted and summed as iBOTPatchLoss.forward_masked's
+                product = (student_head_out["ibot"] * masked_teacher_ibot_softmaxed_centered).mean(-1)
+                ibot_patch_loss = ((1 - product) * masks_weight).sum() / masks.shape[0]
+                loss_dict["diag_ibot_correlation"] = product.detach().mean()
+            else:
+                ibot_patch_loss = self.ibot_patch_loss.forward_masked(
                     student_head_out["ibot"],
                     masked_teacher_ibot_softmaxed_centered,
                     student_masks_flat=masks,
                     n_masked_patches=n_masked_patches,
                     masks_weight=masks_weight,
                 )
-                * loss_scales
-                * ibot_loss_scale
-            )
+            ibot_patch_loss = ibot_patch_loss * loss_scales * ibot_loss_scale
             loss_dict["ibot_loss"] = ibot_patch_loss / 2
-            loss_accumulator += self.ibot_loss_weight * ibot_patch_loss
+            loss_accumulator += self.proto_bank_ibot_loss_weight * ibot_patch_loss
 
         # DINOv2's heads next to the bank: the same loss terms and scales as forward_backward's
         if self.proto_cls_head:

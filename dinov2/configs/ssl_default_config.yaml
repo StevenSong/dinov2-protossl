@@ -124,6 +124,21 @@ proto:
   # KoLeo on the student's global-crop activation vectors (centered over the prototypes per image, so standardized
   # before KoLeo's L2 normalization), per crop as DINOv2's CLS KoLeo: spreads the images' codes. 0 = off
   activation_koleo_loss_weight: 0.0
+  # weight of the bank's iBOT loss (its activations anchored at the masked patches), null = ibot.loss_weight. 0 = none:
+  # the bank trains through its image-level loss and its regularizers only, the patch-level loss is patch_ibot_head's
+  # (SupProto has no patch-level bank term)
+  bank_ibot_loss_weight: null
+  # the bank's iBOT loss: "cross_entropy" (iBOT's, at the bank's temperatures and train.centering) or "correlation":
+  # 1 - the correlation of the student's and the teacher's anchored activation vectors, each standardized over the
+  # prototypes, the teacher's first centered per prototype over the masked patches (per source, as image_standardize's
+  # targets), weighted over the masked patches as iBOT's. as image_loss=correlation, it doesn't reward peaked vectors.
+  # not with a projector on that path
+  patch_loss: cross_entropy
+  # the gradient the bank's losses send into the backbone (through the tokens they match) is multiplied by this; the
+  # prototypes' gradient is unchanged, and the token KoLeo's and the standard heads' are not the bank's. 0 = the bank
+  # learns on the backbone without shaping it: the backbone trains through cls_head / patch_ibot_head (and the token
+  # KoLeo) only
+  backbone_grad_scale: 1.0
   # cls_head: DINOv2's DINO head (dino.head_*) on the CLS token next to the bank, with DINOv2's CLS KoLeo
   # (dino.koleo_loss_weight). both standard heads use softmax centering, as DINOv2's defaults
   cls_head: false

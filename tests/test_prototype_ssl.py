@@ -129,16 +129,31 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
     standardize = cfg.proto.image_standardize
     correlation = standardize and cfg.proto.image_loss == "correlation"
     image_weight = cfg.dino.loss_weight if cfg.proto.image_loss_weight is None else cfg.proto.image_loss_weight
+    bank_ibot_weight = cfg.ibot.loss_weight if cfg.proto.bank_ibot_loss_weight is None else cfg.proto.bank_ibot_loss_weight
+    patch_correlation = cfg.proto.patch_loss == "correlation"
+
+    def standardized(x):
+        return (x - x.mean(-1, keepdim=True)) / x.var(-1, unbiased=False, keepdim=True).add(1e-8).sqrt()
+
+    def bank_input(tokens):
+        # the bank's gradient into the backbone scaled by a hook (the model scales it another way). not at 1: the
+        # extra autograd node changes the float32 summation order, which the token KoLeo on identical mask tokens
+        # amplifies past the gradient tolerance
+        if cfg.proto.backbone_grad_scale == 1:
+            return tokens
+        tokens = tokens.clone()
+        tokens.register_hook(lambda g: g * cfg.proto.backbone_grad_scale)
+        return tokens
 
     def bank_logits(head, activations, kind):
         # the softmax inputs: a projector's outputs, standardized activations, else the scaled activations
         if projected[kind]:
             return head.projectors[kind](activations)
         if kind == "image" and standardize:
-            mean = activations.mean(-1, keepdim=True)
-            std = activations.var(-1, unbiased=False, keepdim=True).add(1e-8).sqrt()
-            z = (activations - mean) / std
+            z = standardized(activations)
             return z if correlation else cfg.proto.image_logit_scale * z
+        if kind == "patch" and patch_correlation:
+            return standardized(activations)
         return scale * activations
 
     with torch.no_grad():
@@ -158,25 +173,36 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
         if not correlation:
             t_targets = F.softmax(t_targets / image_temp, dim=-1)
         t_ibot = t_bank.anchored(t_tokens, g_grid, rows=rows, anchors=anchors).activations
-        t_ibot = F.softmax(bank_logits(teacher.dino_head, t_ibot, "patch") / TEACHER_TEMP, -1)
+        if patch_correlation:  # centered per prototype over the masked patches (no sources: one group)
+            t_ibot = standardized(t_ibot - t_ibot.mean(0))
+        else:
+            t_ibot = F.softmax(bank_logits(teacher.dino_head, t_ibot, "patch") / TEACHER_TEMP, -1)
 
     s_global, s_local = student.backbone(
         [data["collated_global_crops"], data["collated_local_crops"]], masks=[masks, None]
     )
     s_tokens = subtract_cls(s_global["x_norm_clstoken"], s_global["x_norm_patchtokens"])
     l_tokens = subtract_cls(s_local["x_norm_clstoken"], s_local["x_norm_patchtokens"])
-    s_raw = s_bank(s_tokens, g_grid).activations
-    s_ibot = s_bank.anchored(s_tokens, g_grid, rows=rows, anchors=anchors, grad_mask=masks).activations
+    b_tokens, bl_tokens = bank_input(s_tokens), bank_input(l_tokens)
+    s_raw = s_bank(b_tokens, g_grid).activations
+    s_ibot = s_bank.anchored(b_tokens, g_grid, rows=rows, anchors=anchors, grad_mask=masks).activations
     s_ibot = bank_logits(student.dino_head, s_ibot, "patch")
 
-    ibot = (cross_entropy(t_ibot, s_ibot) * data["masks_weight"]).sum() / masks.shape[0]
     koleo = cfg.dino.loss_weight * s_bank.koleo_loss()
     coherence = cfg.proto.coherence_loss_weight * s_bank.coherence_loss(cfg.proto.coherence_margin)
-    total = ibot + koleo + coherence
+    total = koleo + coherence
     losses = {}
+    if bank_ibot_weight > 0:
+        if patch_correlation:
+            ibot_rows = 1 - (t_ibot * s_ibot).mean(-1)
+        else:
+            ibot_rows = cross_entropy(t_ibot, s_ibot)
+        ibot = (ibot_rows * data["masks_weight"]).sum() / masks.shape[0]
+        losses["ibot_loss"] = ibot / 2
+        total = total + bank_ibot_weight * ibot
     if image_weight > 0:
         s_act = student_factor * bank_logits(student.dino_head, s_raw, "image")
-        l_act = student_factor * bank_logits(student.dino_head, s_bank(l_tokens, l_grid).activations, "image")
+        l_act = student_factor * bank_logits(student.dino_head, s_bank(bl_tokens, l_grid).activations, "image")
         # per-row loss: the cross-entropy, or 1 - the correlation of standardized vectors
         row_loss = (lambda t, s: 1 - (t * s).mean(-1)) if correlation else cross_entropy
         local = sum(row_loss(t, s).mean() for s in l_act.chunk(N_LOCAL) for t in t_targets.chunk(2)) / n_terms
@@ -222,7 +248,6 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
         losses["patch_ibot_loss"] = patch / 2
         total = total + patch
     losses |= {
-        "ibot_loss": ibot / 2,
         "koleo_loss": koleo,
         "coherence_loss": coherence,
     }
@@ -250,6 +275,13 @@ def first_tokens(monkeypatch):
         {"image_standardize": True, "image_logit_scale": 2.0, "image_loss": "correlation"},
         {"image_standardize": True, "image_loss": "correlation", "image_loss_weight": 0.5},
         {"activation_koleo_loss_weight": 0.5},
+        {"bank_ibot_loss_weight": 0.5},
+        {"patch_loss": "correlation"},
+        {"patch_loss": "correlation", "bank_ibot_loss_weight": 0.5, "logit_scale": 3.7},
+        {"patch_loss": "correlation", "image_standardize": True, "image_loss": "correlation"},
+        {"backbone_grad_scale": 0.3},
+        # the token KoLeo's gradient is not the bank's: not scaled
+        {"backbone_grad_scale": 0.3, "token_koleo_loss_weight": 0.5, "token_koleo_tokens_per_image": 3},
     ],
 )
 def test_forward_backward_matches_manual(proto, first_tokens):
@@ -290,6 +322,9 @@ HEADS = {
         ({"patch_ibot_head": True, "token_koleo_loss_weight": 0.5}, 0),
         ({"projector": "image", "cls_head": True, "patch_ibot_head": True, "activation_koleo_loss_weight": 0.5}, 0.1),
         ({"image_loss_weight": 0, "cls_head": True, "patch_ibot_head": True}, 0.1),
+        ({"bank_ibot_loss_weight": 0, "patch_ibot_head": True}, 0),
+        ({"backbone_grad_scale": 0, "cls_head": True, "patch_ibot_head": True, "token_koleo_loss_weight": 0.5}, 0.1),
+        ({"backbone_grad_scale": 0.1, "cls_head": True, "patch_ibot_head": True, "patch_loss": "correlation"}, 0.1),
     ],
 )
 def test_heads_match_manual(proto, koleo, first_tokens):
@@ -304,6 +339,8 @@ def test_heads_match_manual(proto, koleo, first_tokens):
             assert isinstance(projector[0], nn.LayerNorm) and projector[1].last_layer.weight_v.grad.abs().sum() > 0
     if cfg.proto.image_loss_weight == 0:
         assert not {"dino_local_crops_loss", "dino_global_crops_loss"} & set(loss_dict)
+    if cfg.proto.bank_ibot_loss_weight == 0:
+        assert "ibot_loss" not in loss_dict
     for key in ("cls_head", "ibot_head"):
         if key in model.student:
             assert model.student[key].last_layer.weight_v.grad.abs().sum() > 0
@@ -508,6 +545,11 @@ def test_bank_is_last_layer_with_weight_decay():
         {"proto": {"image_loss": "correlation"}},  # needs image_standardize
         {"proto": {"image_loss": "mse", "image_standardize": True}},
         {"proto": {"image_loss": "correlation", "image_standardize": True, "image_target_entropy": 1.0}},
+        {"proto": {"bank_ibot_loss_weight": 1.0}, "ibot": {"loss_weight": 0}},
+        {"proto": {"patch_loss": "mse"}},
+        {"proto": {"patch_loss": "correlation", "projector": True}},
+        {"proto": {"backbone_grad_scale": -0.5}},
+        {"proto": {"backbone_grad_scale": 0}},  # the backbone would train through the token KoLeo only
     ],
 )
 def test_invalid_configs(overrides):
@@ -656,3 +698,39 @@ def test_pretrained_head_weights(tmp_path):
         SSLMetaArch(make_cfg(**head))
     with pytest.raises(ValueError, match="pretrained_head_weights"):
         SSLMetaArch(make_cfg(**plain, ibot={"separate_head": True}, **head))
+
+
+def test_backbone_grad_scale_scales_bank_gradient_only():
+    # the backbone's gradient (bank losses only) scales with backbone_grad_scale, the prototypes' doesn't move
+    grads = {}
+    for scale in (1.0, 0.25):
+        model = make_model(make_cfg(proto={"backbone_grad_scale": scale, "coherence_loss_weight": 0}))
+        model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
+        grads[scale] = {n: p.grad.clone() for n, p in model.student.named_parameters() if p.grad is not None}
+    assert set(grads[1.0]) == set(grads[0.25])
+    for name, g in grads[1.0].items():
+        expected = g if name.startswith("dino_head.") else 0.25 * g
+        torch.testing.assert_close(grads[0.25][name], expected, atol=1e-7, rtol=1e-5, msg=name)
+    assert any(name.startswith("backbone.") and g.abs().sum() > 0 for name, g in grads[1.0].items())
+
+
+def test_patch_correlation_centers_per_source(monkeypatch):
+    # the bank's iBOT correlation targets are centered per source over the masked patches, then standardized
+    cfg = make_cfg(proto={"patch_loss": "correlation"}, train={"centering": "sinkhorn_knopp_per_source"})
+    model = make_model(cfg)
+    sources = [1, 0, 0, 1]
+    data = make_batch(sources=sources)
+    seen = []
+
+    def center(x, groups=None):
+        seen.append(groups)
+        return original(x, groups)
+
+    original = dinov2.train.ssl_meta_arch._center_per_group
+    monkeypatch.setattr(dinov2.train.ssl_meta_arch, "_center_per_group", center)
+    loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
+    assert all(torch.isfinite(v) for v in loss_dict.values())
+    n_patches = (GLOBAL // PATCH) ** 2
+    masked_sources = torch.tensor(sources).repeat(2)[data["mask_indices_list"] // n_patches]
+    assert len(seen) == 1 and torch.equal(seen[0], masked_sources)
+    assert -1 - 1e-5 <= loss_dict["diag_ibot_correlation"] <= 1 + 1e-5
