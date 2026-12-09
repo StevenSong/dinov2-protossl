@@ -633,3 +633,26 @@ def test_correlation_loss():
     torch.testing.assert_close(loss([z], [-z]), torch.tensor(2.0), atol=1e-5, rtol=0)
     w = dinov2.train.ssl_meta_arch._standardize(torch.randn(6, 10))
     torch.testing.assert_close(loss([z], [w]), ((z - w) ** 2).sum(-1).mean() / 20, atol=1e-5, rtol=0)
+
+
+def test_pretrained_head_weights(tmp_path):
+    import hashlib
+
+    from safetensors.torch import save_file
+
+    plain = {"proto": {"enabled": False}, "dino": {"head_n_prototypes": 32, "koleo_loss_weight": 0}}
+    torch.manual_seed(1)
+    src = SSLMetaArch(make_cfg(**plain)).student.dino_head
+    path = tmp_path / "dino_head.safetensors"
+    save_file({k: v.contiguous() for k, v in src.state_dict().items()}, path)
+    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    head = {"student": {"pretrained_head_weights": str(path), "pretrained_head_weights_sha256": sha256}}
+    torch.manual_seed(2)
+    model = SSLMetaArch(make_cfg(**plain, **head))
+    for k, v in src.state_dict().items():
+        assert torch.equal(model.student.dino_head.state_dict()[k], v)
+    # the bank or a separate iBOT head has no shared DINO / iBOT head to load into
+    with pytest.raises(ValueError, match="pretrained_head_weights"):
+        SSLMetaArch(make_cfg(**head))
+    with pytest.raises(ValueError, match="pretrained_head_weights"):
+        SSLMetaArch(make_cfg(**plain, ibot={"separate_head": True}, **head))

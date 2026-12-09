@@ -18,7 +18,7 @@ from dinov2.loss import DINOLoss, iBOTPatchLoss, KoLeoLoss
 from dinov2.loss.sinkhorn_knopp import _all_reduce, sinkhorn_knopp
 from dinov2.models import build_model_from_cfg
 from dinov2.layers import DINOHead
-from dinov2.utils.utils import has_batchnorms, load_backbone_weights
+from dinov2.utils.utils import has_batchnorms, load_backbone_weights, load_head_weights
 from dinov2.utils.param_groups import get_params_groups_with_decay, fuse_params_groups
 from dinov2.fsdp import get_fsdp_wrapper, ShardedGradScaler, get_fsdp_modules, reshard_fsdp_model
 
@@ -302,6 +302,16 @@ class SSLMetaArch(nn.Module):
 
         self.student = nn.ModuleDict(student_model_dict)
         self.teacher = nn.ModuleDict(teacher_model_dict)
+
+        if cfg.student.pretrained_head_weights:
+            # a trained DINOv2 run's shared DINO / iBOT head (e.g. RAD-DINO's), to continue that run's objective;
+            # the teacher's copy comes from the student in prepare_for_distributed_training, as the backbone's
+            if self.do_proto or self.ibot_separate_head or "dino_head" not in self.student:
+                raise ValueError("student.pretrained_head_weights loads the shared DINO / iBOT head of plain DINOv2")
+            logger.info(f"OPTIONS -- pretrained head weights: loading from {cfg.student.pretrained_head_weights}")
+            load_head_weights(
+                self.student.dino_head, cfg.student.pretrained_head_weights, cfg.student.pretrained_head_weights_sha256
+            )
 
         # there is no backpropagation through the teacher, so no need for gradients
         for p in self.teacher.parameters():

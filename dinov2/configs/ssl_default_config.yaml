@@ -157,6 +157,10 @@ student:
   drop_path_uniform: true
   pretrained_weights: ''
   pretrained_weights_sha256: ''  # required with pretrained_weights
+  # plain DINOv2 only (proto.enabled false, ibot.separate_head false): the shared DINO / iBOT head of a trained run
+  # (e.g. RAD-DINO's dino_head.safetensors), loaded into the student before the teacher copies it
+  pretrained_head_weights: ''
+  pretrained_head_weights_sha256: ''  # required with pretrained_head_weights
   ffn_layer: "mlp"
   block_chunks: 0
   qkv_bias: true

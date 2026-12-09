@@ -69,6 +69,24 @@ def load_backbone_weights(model, path, sha256):
     logger.info(f"Loaded backbone weights from {path}")
 
 
+def load_head_weights(head, path, sha256):
+    """
+    Strictly load a DINOHead state dict (e.g. RAD-DINO's released dino_head.safetensors, a .safetensors file, or a
+    torch state dict) into a DINOHead. The file must have the given sha256, as load_backbone_weights.
+    """
+    actual = file_sha256(path)
+    if actual != sha256:
+        raise ValueError(f"sha256 of {path} is {actual}, expected {sha256}")
+    if path.endswith(".safetensors"):
+        from safetensors.torch import load_file
+
+        state_dict = load_file(path)
+    else:
+        state_dict = torch.load(path, map_location="cpu", weights_only=True)
+    head.load_state_dict(state_dict, strict=True)
+    logger.info(f"Loaded head weights from {path}")
+
+
 def fix_random_seeds(seed=31):
     """
     Fix random seeds.
