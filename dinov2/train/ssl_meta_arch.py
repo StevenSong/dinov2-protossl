@@ -191,6 +191,8 @@ class SSLMetaArch(nn.Module):
                 raise ValueError(f"proto.backbone_grad_scale must be >= 0, got {cfg.proto.backbone_grad_scale}")
             if cfg.proto.backbone_grad_scale == 0 and not (self.proto_cls_head or self.proto_patch_ibot_head):
                 raise ValueError("proto.backbone_grad_scale=0 needs proto.cls_head or proto.patch_ibot_head")
+            if cfg.proto.cluster_loss_weight < 0:
+                raise ValueError(f"proto.cluster_loss_weight must be >= 0, got {cfg.proto.cluster_loss_weight}")
 
         logger.info("OPTIONS -- DINO")
         if self.do_dino:
@@ -671,6 +673,7 @@ class SSLMetaArch(nn.Module):
         # global crops' activations)
         image_loss = self.proto_image_loss_weight > 0
         activation_koleo = self.proto_activation_koleo_loss_weight > 0
+        cluster_loss_weight = self.cfg.proto.cluster_loss_weight
 
         def softmax_inputs(out, name, kind):
             # out[name] -> the softmax inputs: a projector's outputs, standardized activations, or scaled activations
@@ -759,6 +762,12 @@ class SSLMetaArch(nn.Module):
                 gap = activations["global"] - activations["window"]  # (2B, P)
                 loss_dict["diag_window_gap_mean"] = gap.float().mean()
                 loss_dict["diag_window_gap_std"] = gap.float().std(dim=-1).mean()  # softmax ignores a uniform shift
+            # per student global crop row, the prototype its image-level target ranks first (the cluster term's label);
+            # a projector's targets are not over the prototypes: then the other crop's most activated prototype
+            if self.proto_image_projector:
+                target_prototypes = torch.cat(activations["global"].chunk(n_global_crops)[::-1]).argmax(-1)
+            else:
+                target_prototypes = teacher_dino_softmaxed_centered_list.flatten(0, 1).argmax(-1)
             if not correlation:  # the targets are distributions
                 target_mean = teacher_dino_softmaxed_centered_list.flatten(0, 1).float().mean(dim=0)
                 loss_dict["diag_teacher_perplexity"] = torch.special.entr(target_mean).sum().exp()
@@ -803,7 +812,9 @@ class SSLMetaArch(nn.Module):
         # student_global_tokens)
         backbone_grad_scale = self.cfg.proto.backbone_grad_scale
         bank_global_tokens = _scale_grad(student_global_tokens, backbone_grad_scale)
-        image_queries = {"global": (bank_global_tokens, global_grid)} if image_loss or activation_koleo else {}
+        image_queries = {}
+        if image_loss or activation_koleo or cluster_loss_weight > 0:
+            image_queries["global"] = (bank_global_tokens, global_grid)
         if n_local_crops > 0 and image_loss:
             student_local_tokens = subtract_cls(
                 student_local_out["x_norm_clstoken"], student_local_out["x_norm_patchtokens"]
@@ -819,7 +830,19 @@ class SSLMetaArch(nn.Module):
             regularize=True,
             coherence_margin=self.cfg.proto.coherence_margin,
             subprototype_max_cos=self.cfg.proto.subprototype_max_cos,
+            similarities="global" in image_queries,
         )
+        if "global" in image_queries:
+            # ProtoViT's cluster term with the teacher's assignment as the label: the best single subprototype
+            # similarity of each crop's target prototype
+            similarities = student_head_out.pop("global_similarities")  # (2B, P, K)
+            rows = torch.arange(similarities.shape[0], device=device)
+            cluster = similarities[rows, target_prototypes].max(-1).values.float().mean()
+            loss_dict["diag_cluster_similarity"] = cluster.detach()
+            if cluster_loss_weight > 0:
+                cluster_loss = -cluster_loss_weight * cluster
+                loss_dict["cluster_loss"] = cluster_loss
+                loss_accumulator += cluster_loss
         if activation_koleo:
             # each image's code: its activations, centered over the prototypes (KoLeo L2-normalizes them)
             codes = student_head_out.get("global_activations", student_head_out["global"]).float()

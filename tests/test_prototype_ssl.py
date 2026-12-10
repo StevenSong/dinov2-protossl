@@ -184,7 +184,8 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
     s_tokens = subtract_cls(s_global["x_norm_clstoken"], s_global["x_norm_patchtokens"])
     l_tokens = subtract_cls(s_local["x_norm_clstoken"], s_local["x_norm_patchtokens"])
     b_tokens, bl_tokens = bank_input(s_tokens), bank_input(l_tokens)
-    s_raw = s_bank(b_tokens, g_grid).activations
+    s_match = s_bank(b_tokens, g_grid)
+    s_raw = s_match.activations
     s_ibot = s_bank.anchored(b_tokens, g_grid, rows=rows, anchors=anchors, grad_mask=masks).activations
     s_ibot = bank_logits(student.dino_head, s_ibot, "patch")
 
@@ -247,6 +248,15 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
         patch = (cross_entropy(t_patch, s_patch) * data["masks_weight"]).sum() / masks.shape[0]
         losses["patch_ibot_loss"] = patch / 2
         total = total + patch
+    # cluster term: the best subprototype similarity of each crop's target prototype (the target's argmax; with an
+    # image projector, the other crop's most activated prototype). logged when the model matches the global crops
+    if image_weight > 0 or cfg.proto.activation_koleo_loss_weight > 0 or cfg.proto.cluster_loss_weight > 0:
+        target = (torch.cat(t_raw.chunk(2)[::-1]) if projected["image"] else t_targets).argmax(-1)
+        cluster = s_match.similarities[torch.arange(len(target)), target].max(-1).values.mean()
+        losses["diag_cluster_similarity"] = cluster.detach()
+        if cfg.proto.cluster_loss_weight > 0:
+            losses["cluster_loss"] = -cfg.proto.cluster_loss_weight * cluster
+            total = total + losses["cluster_loss"]
     losses |= {
         "koleo_loss": koleo,
         "coherence_loss": coherence,
@@ -282,6 +292,12 @@ def first_tokens(monkeypatch):
         {"backbone_grad_scale": 0.3},
         # the token KoLeo's gradient is not the bank's: not scaled
         {"backbone_grad_scale": 0.3, "token_koleo_loss_weight": 0.5, "token_koleo_tokens_per_image": 3},
+        {"cluster_loss_weight": 0.8},
+        {"cluster_loss_weight": 0.8, "logit_scale": 3.7, "backbone_grad_scale": 0.3},
+        # the label is the argmax of the standardized targets
+        {"cluster_loss_weight": 0.8, "image_standardize": True, "image_loss": "correlation"},
+        # the student's global crops are matched for the cluster term alone
+        {"cluster_loss_weight": 0.8, "image_loss_weight": 0, "cls_head": True},
     ],
 )
 def test_forward_backward_matches_manual(proto, first_tokens):
@@ -321,6 +337,8 @@ HEADS = {
         ({"projector": True, "cls_head": True, "patch_ibot_head": True}, 0.1),
         ({"patch_ibot_head": True, "token_koleo_loss_weight": 0.5}, 0),
         ({"projector": "image", "cls_head": True, "patch_ibot_head": True, "activation_koleo_loss_weight": 0.5}, 0.1),
+        # the cluster term's label: the other crop's most activated prototype
+        ({"projector": "image", "cls_head": True, "patch_ibot_head": True, "cluster_loss_weight": 0.8}, 0.1),
         ({"image_loss_weight": 0, "cls_head": True, "patch_ibot_head": True}, 0.1),
         ({"bank_ibot_loss_weight": 0, "patch_ibot_head": True}, 0),
         ({"backbone_grad_scale": 0, "cls_head": True, "patch_ibot_head": True, "token_koleo_loss_weight": 0.5}, 0.1),
@@ -402,13 +420,15 @@ def test_diagnostics_logged():
         "diag_bank_within_cos",
         "diag_bank_closest_within_cos",
         "diag_bank_nearest_other_cos",
+        "diag_cluster_similarity",
     }
-    assert "separation_loss" not in loss_dict  # off by default
+    assert "separation_loss" not in loss_dict and "cluster_loss" not in loss_dict  # off by default
     assert all(torch.isfinite(loss_dict[k]) and not loss_dict[k].requires_grad for k in diag)
     assert 1 <= loss_dict["diag_teacher_perplexity"] <= model.cfg.proto.n_prototypes
     assert 0 <= loss_dict["diag_teacher_entropy"] <= math.log(model.cfg.proto.n_prototypes) + 1e-4
     assert 0 <= loss_dict["diag_token_alignment"] <= 1 + 1e-4
     assert 1 <= loss_dict["diag_bank_batch_winners"] <= min(2 * BATCH, model.cfg.proto.n_prototypes)
+    assert -1 - 1e-5 <= loss_dict["diag_cluster_similarity"] <= 1 + 1e-5
     # bank initialized normalized, KoLeo/coherence see the same bank
     torch.testing.assert_close(loss_dict["diag_bank_norm"], torch.tensor(1.0))
 
@@ -550,6 +570,7 @@ def test_bank_is_last_layer_with_weight_decay():
         {"proto": {"patch_loss": "correlation", "projector": True}},
         {"proto": {"backbone_grad_scale": -0.5}},
         {"proto": {"backbone_grad_scale": 0}},  # the backbone would train through the token KoLeo only
+        {"proto": {"cluster_loss_weight": -0.8}},
     ],
 )
 def test_invalid_configs(overrides):
@@ -734,3 +755,21 @@ def test_patch_correlation_centers_per_source(monkeypatch):
     masked_sources = torch.tensor(sources).repeat(2)[data["mask_indices_list"] // n_patches]
     assert len(seen) == 1 and torch.equal(seen[0], masked_sources)
     assert -1 - 1e-5 <= loss_dict["diag_ibot_correlation"] <= 1 + 1e-5
+
+
+def test_cluster_loss_raises_target_similarity():
+    # a few SGD steps on the bank, where the cluster term is its only loss (the CLS head's loss reaches the backbone
+    # and the CLS head only), raise the target prototypes' best subprototype similarity
+    proto = {"cluster_loss_weight": 1.0, "image_loss_weight": 0, "cls_head": True}
+    cfg = make_cfg(proto={**proto, "coherence_loss_weight": 0, "koleo_loss_weight": 0}, ibot={"loss_weight": 0})
+    model = make_model(cfg)
+    opt = torch.optim.SGD(model.student.dino_head.parameters(), lr=0.5)
+    data = make_batch()
+    first = None
+    for _ in range(5):
+        opt.zero_grad()
+        loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
+        first = loss_dict["diag_cluster_similarity"] if first is None else first
+        torch.testing.assert_close(loss_dict["cluster_loss"], -loss_dict["diag_cluster_similarity"])
+        opt.step()
+    assert loss_dict["diag_cluster_similarity"] > first + 0.05

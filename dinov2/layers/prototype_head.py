@@ -57,6 +57,7 @@ class PrototypeHead(nn.Module):
         regularize: bool = False,
         coherence_margin: float = 0.0,
         subprototype_max_cos: float | None = None,
+        similarities: bool = False,
     ) -> dict[str, torch.Tensor]:
         """
         image_queries: name -> (tokens (B, N, D), grid), image-level matching -> activations (B, P)
@@ -64,11 +65,18 @@ class PrototypeHead(nn.Module):
             rows[q] -> activations (Q, P), see PrototypeBank.anchored
         regularize: also return the "koleo" and "coherence" losses, "separation" if subprototype_max_cos is given, and
             the bank statistics (as "bank_<name>")
+        similarities: also return each image query's per-subprototype matched similarities (B, P, K) as
+            out[f"{name}_similarities"]
         where its kind has a projector, out[name] is the projector's output and out[f"{name}_activations"] the
             activations
         """
         bank = self.last_layer
-        out = {name: bank(tokens, grid).activations for name, (tokens, grid) in image_queries.items()}
+        out = {}
+        for name, (tokens, grid) in image_queries.items():
+            match = bank(tokens, grid)
+            out[name] = match.activations
+            if similarities:
+                out[f"{name}_similarities"] = match.similarities
         for name, (tokens, grid, rows, anchors, grad_mask) in (patch_queries or {}).items():
             out[name] = bank.anchored(tokens, grid, rows=rows, anchors=anchors, grad_mask=grad_mask).activations
         if self.projectors is not None:

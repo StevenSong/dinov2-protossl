@@ -139,6 +139,12 @@ proto:
   # learns on the backbone without shaping it: the backbone trains through cls_head / patch_ibot_head (and the token
   # KoLeo) only
   backbone_grad_scale: 1.0
+  # ProtoViT's cluster term (SupProto's clst, weight 0.8 there) with the teacher's assignment as the label: per student
+  # global crop, the best single subprototype similarity of the prototype its image-level target ranks first (argmax;
+  # with an image projector, the other crop's most activated prototype), averaged over the crops and maximized. pulls
+  # that prototype onto a real patch token (and the token toward it). 0 = off; diag_cluster_similarity is logged
+  # either way
+  cluster_loss_weight: 0.0
   # cls_head: DINOv2's DINO head (dino.head_*) on the CLS token next to the bank, with DINOv2's CLS KoLeo
   # (dino.koleo_loss_weight). both standard heads use softmax centering, as DINOv2's defaults
   cls_head: false
