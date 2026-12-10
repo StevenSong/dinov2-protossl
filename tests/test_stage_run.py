@@ -88,3 +88,22 @@ def test_needs_pretrained_weights(tmp_path, run_inputs):
     opts, _, _ = run_inputs
     with pytest.raises(ValueError, match="pretrained_weights"):
         begin(tmp_path / "stage", [opts[0], "student.pretrained_weights="])
+
+
+def test_cli_takes_slurm_train_sh_argument_order(tmp_path, run_inputs, monkeypatch, capsys):
+    # slurm/train.sh: begin <stage_dir> --world-size <n> --config-file <yaml> key=value ...
+    opts, _, _ = run_inputs
+    import protossl_rad.tools.stage_runs as stage_runs
+
+    calls = []
+    monkeypatch.setenv("SLURM_JOB_ID", "9")
+    monkeypatch.setenv("PROTOSSL_DINO_COMMIT", "commit")
+    monkeypatch.setattr(stage_runs, "code_fingerprint", lambda repo, commit, paths: CODE)
+    monkeypatch.setattr(stage_run, "begin", lambda *a: calls.append(a) or ("run", tmp_path))
+    argv = ["begin", str(tmp_path / "stage"), "--world-size", "8", "--config-file", CONFIG, *opts]
+    stage_run.main(argv)
+    assert calls == [(tmp_path / "stage", CONFIG, opts, 8, "9", "commit", CODE)]
+    assert capsys.readouterr().out.split() == ["run", str(tmp_path)]
+    for bad in ["--no-such-flag", "not-an-override"]:
+        with pytest.raises(SystemExit):
+            stage_run.main(argv + [bad])

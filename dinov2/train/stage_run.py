@@ -91,7 +91,13 @@ def main(argv: list[str] | None = None) -> None:
     c = sub.add_parser("check")
     c.add_argument("version", type=Path)
     c.add_argument("config_yaml")
-    args = parser.parse_args(argv)
+    # argparse fills both of begin's positionals at the first run of positional words, so the overrides after
+    # --world-size / --config-file (slurm/train.sh's order) come back unrecognized: they are the overrides
+    args, rest = parser.parse_known_args(argv)
+    if rest:
+        if args.command != "begin" or any(a.startswith("-") or "=" not in a for a in rest):
+            parser.error(f"unrecognized arguments: {' '.join(rest)}")
+        args.opts += rest
     if args.command == "begin":
         from protossl_rad.tools.stage_runs import code_fingerprint
 
