@@ -3,13 +3,13 @@
 # <dataset>/<experiment> at <seed> (dinov2.train.stage_run on protossl_rad.tools.stage_runs; experiments/ submits
 # it). Run it through slurm/submit.sh:
 #
-#   1 whole node, 4 GPUs x 80 = the config's global batch of 320:
-#     slurm/submit.sh -N1 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh pretrain/protossl-mcr 0 \
+#   8 GPUs x 40 = the config's global batch of 320, on 2 whole nodes (both rails, see below):
+#     slurm/submit.sh -N2 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh pretrain/protossl-mcr 0 \
 #       --config-file dinov2/configs/train/vitb14_cxr.yaml <key=value overrides...>
-#   8 GPUs, preferably on 4 nodes on one rail:
+#   or on 4 nodes on one rail:
 #     slurm/submit.sh -N4 --ntasks-per-node=2 --gres=gpu:h200_rail0:2 -- slurm/train.sh ...
-#   or on 2 whole nodes (both rails, see below):
-#     slurm/submit.sh -N2 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh ...
+#   1 whole node, 4 GPUs (with train.batch_size_per_gpu=80 for the same global batch):
+#     slurm/submit.sh -N1 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh ...
 #
 # The rails aren't routed to each other, and NCCL rings that cross between nodes from one
 # rail to the other hang. On one rail (pick it by hand: scontrol show node -> GresUsed), NCCL

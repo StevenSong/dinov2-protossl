@@ -15,15 +15,26 @@ proto:
   coherence_margin: 0.3
   # the DINO / iBOT gradients alone slowly merge each prototype's subprototypes; the cap keeps them distinct
   subprototype_max_cos: 0.9
+  # training-only DINOv2 DINO + iBOT heads next to the bank (the export drops them): in dev runs (rounds 7b, 8) they
+  # raised the bank's linear probe by ~0.02-0.03 (BRAX, VinDr) at the same bank usage
+  cls_head: true
+  patch_ibot_head: true
+  # the heads at DINOv2's temperatures; the bank's stay at teacher.*_teacher_temp
+  head_warmup_teacher_temp: 0.04
+  head_teacher_temp: 0.07
 dino:
-  koleo_loss_weight: 0  # replaced by the prototype KoLeo (proto.koleo_loss_weight)
-# schedule (train.OFFICIAL_EPOCH_LENGTH, optim.epochs, evaluation.eval_period_iterations): 1 node x 4 GPUs x 80 = a
-# global batch of 320, to limit the GPU footprint, for 50 epochs (as full run 31391, which on all 501,688 images ran
-# OFFICIAL_EPOCH_LENGTH 1568 every 3,920 iterations). 50 x 1535 x 320 = 24.56M images seen. RAD-DINO: 40 per GPU on
-# 16 GPUs = 640 for 100 epochs; their lr follows from the batch through optim.scaling_rule. on another GPU count,
-# change all three keys together
+  koleo_loss_weight: 0.1  # cls_head's CLS KoLeo (DINOv2's); the bank's is proto.koleo_loss_weight
+  # 16,384 as in the dev runs (65,536, DINOv2's, ran out of memory at 80 per GPU)
+  head_n_prototypes: 16384
+ibot:
+  head_n_prototypes: 16384
+# schedule (train.OFFICIAL_EPOCH_LENGTH, optim.epochs, evaluation.eval_period_iterations): a global batch of 320 for
+# 50 epochs, 8 GPUs x 40 (1 node x 4 GPUs x 80 in full run 31391, which on all 501,688 images ran OFFICIAL_EPOCH_LENGTH
+# 1568 every 3,920 iterations). 50 x 1535 x 320 = 24.56M images seen. RAD-DINO: 40 per GPU on 16 GPUs = 640 for 100
+# epochs; their lr follows from the batch through optim.scaling_rule. Sinkhorn-Knopp and the centering see the
+# global batch, the KoLeo terms the GPU's. on a global batch other than 320, change all three keys together
 train:
-  batch_size_per_gpu: 80
+  batch_size_per_gpu: 40
   dataset_path: REQUIRED_ON_COMMAND_LINE  # (OmegaConf ??? would silently keep the default when merged)
   # ceil(491,056 mcr-v2 training images / 320). RAD-DINO's 0 (auto) is fork-only
   OFFICIAL_EPOCH_LENGTH: 1535
@@ -46,6 +57,8 @@ teacher:
   # fixed: Sinkhorn-Knopp targets at the DINOv2 temperatures (0.04 -> 0.07) are near uniform and barely train
   warmup_teacher_temp: 0.01
   teacher_temp: 0.01
+  # the heads' warmup (proto.head_*teacher_temp) over the first 30% of training, as RAD-DINO's 30 of 100 epochs
+  warmup_teacher_temp_epochs: 15
 optim:
   epochs: 50
   warmup_epochs: 5
