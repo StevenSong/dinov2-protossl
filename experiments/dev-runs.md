@@ -176,9 +176,9 @@ Ranges are over checkpoints 1999-7999.
   the batch: 80 -> ~58 effective prototypes, 320 -> ~18, 640 -> ~11. Dev arms at 1x80 train ~3x softer image targets than
   the 1x4 full runs, so round 5-9 conclusions about image-level targets may not transfer to full scale.
 
-## Round 10: token rank (D1) and gradient density (D2) (`round10/`, code c710eea)
+## Round 10: token rank (D1), gradient density (D2), arms A / D / AD / B (`round10/`, code c710eea)
 
-Diagnostics only, no training. `round10/token_diag.py`: 832 random BRAX test images at 518, each model's
+Diagnostics first (no training). `round10/token_diag.py`: 832 random BRAX test images at 518, each model's
 preprocessing. Tokens = the bank's input (final-norm patch tokens minus CLS). pr = participation ratio,
 er = entropy effective rank.
 
@@ -211,6 +211,45 @@ student = random resized crop at scale 0.5-1; Sinkhorn-Knopp over 208 rows at 0.
 The sharp cross-entropy concentrates the backbone's gradient on ~5-9% of the tokens through ~20-36 prototypes, on
 either bank. The correlation loss is close to the dense readout. ("tokens with nonzero gradient" is ~0.9-1.0 for
 every loss: softmax gradients are never exactly zero, so that metric was dropped.)
+
+**Arms (8k, 1x80, round 6-9 schedule, `round10/arms.sh`, code c710eea).** Every arm is on E1 (round 8):
+
+- **A:** points 1-3 and D2. Both bank terms become correlations of standardized activation vectors:
+  `proto.image_standardize`, `image_loss=correlation` and `patch_loss=correlation`. The bank has no Sinkhorn-Knopp.
+- **D:** D1. No token KoLeo, as in SupProto.
+- **AD:** A and D together.
+- **B:** point 4. No bank iBOT term (`bank_ibot_loss_weight=0`), as in SupProto. This also halves the total
+  patch-level loss weight, so it is confounded.
+
+Results are test macro. Round 8's E1 @7999 is the reference: VinDr overlap bank 0.797, non-overlap bank 0.836,
+overlap cls+mean 0.825, BRAX bank 0.756, BRAX cls+mean 0.768.
+
+| arm | VinDr overlap bank 2k / 4k / 6k / 8k | non-overlap bank @8k | overlap cls+mean @8k | BRAX bank / cls+mean @8k | winners / batch @7.5k |
+|---|---|---|---|---|---|
+| A | 0.779 / 0.761 / 0.774 / 0.770 | 0.834 | 0.815 | 0.746 / 0.766 | 27 |
+| D | 0.765 / 0.776 / 0.775 / 0.782 | 0.813 | 0.802 | 0.760 / 0.769 | 129 |
+| AD | 0.773 / 0.767 / 0.781 / 0.808 | 0.815 | 0.822 | 0.743 / 0.786 | 27 |
+| B | 0.771 / 0.757 / 0.765 / 0.766 | 0.813 | 0.798 | 0.752 / 0.755 | 143 |
+
+- **No arm beats E1 on the target.** AD @7999 (0.808) is at the top of E1's range.
+  - AD's bank was flat before that: 0.777 @999, 0.762 @2999. 4999 and 6999 were not probed, so the rise rests on one
+    checkpoint.
+  - AD's backbone rises steadily, the only arm to do so: BRAX cls+mean 0.744 to 0.786 (above E1), VinDr overlap
+    cls+mean 0.783 to 0.822.
+- **Every arm is below E1 on the guard** (non-overlap bank), by 0.002-0.023.
+- **The correlation losses (A, AD) cut bank usage about 5x** (27 winners per batch vs 129-143). AD's tokens align to
+  0.98 by 3.5k (SupProto's are 0.98) without collapsing: the CLS head's global loss stays around 0.5.
+- **D:** dropping the token KoLeo makes patch targets much easier (patch iBOT loss 0.44 vs E1's 1.89 at 7.4k). The bank
+  is unchanged.
+- **B:** without the bank iBOT term the bank is worse on VinDr (-0.03 overlap, -0.02 non-overlap). Point 4 is
+  deprioritized.
+- **Check:** the step-0 re-probe on the rebuilt caches reproduces round 8 exactly (31391 overlap bank 0.824, init
+  overlap cls+mean 0.834).
+- **Open: same-code E1 control.** Every arm, B included, starts ~0.03 below E1 @1999 (0.806). The resolved configs equal
+  E1's plus the new keys at defaults. An E1 replicate on c710eea was stopped after 8 min when the lease went to the full
+  run.
+- **Decision:** the full ProtoSSL MCR run uses E (d8f4c42): job 31982, 8 GPUs x 40 on nvl03 + nvl04, global batch 320.
+  The smoke ran at 1.17 s/it at 40 per GPU; the full run logged 1.19 s/it at step 10.
 
 ## Gotchas found along the way
 
