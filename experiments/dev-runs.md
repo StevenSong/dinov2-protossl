@@ -342,6 +342,7 @@ reproduces round 8's numbers exactly (VinDr 0.927 / 0.927, BRAX 0.806).
 | RadJEPA (HF b344f9f, `encoder`) | mean final-norm token, 224, ImageNet norm | 0.617 | 0.674 | 0.661 |
 | EVA-X-B (HF MapleF/eva_x 35ddcd6) | fc_norm(mean token), Resize 256 bicubic + crop 224, their mean/std | 0.912 | 0.914 | 0.804 |
 | CheXFound ViT-L/16 (Drive `teacher_checkpoint.pth`, sha256 839de84b...0909) | final-norm CLS of last 4 blocks, 512 bicubic, per-image min-max + ImageNet norm | 0.888 | 0.911 | 0.798 |
+| RayDINO ViT-L/16 (Meta form, `xray_dino_vitl16_pretrained-ad31c2b0.pth`) | mean final-norm patch token (paper: average pooling) / cls+mean, 512, ImageNet norm | 0.884 / 0.898 | 0.908 / 0.913 | 0.794 / 0.803 |
 
 - **RadJEPA:**
   - Config sweep: {224, 518} x {ImageNet, CXR} normalization all land at 0.62-0.64 / 0.64-0.68 / 0.66-0.68.
@@ -360,8 +361,12 @@ reproduces round 8's numbers exactly (VinDr 0.927 / 0.927, BRAX 0.806).
   - The Drive files are dated 2024-12-16, before arXiv v1. That suggests the CXR-1M model, whose corpus (v1 Table I) includes
     all 18k VinDr-CXR images and BRAX. v2 retrains without VinDr.
   - Even with possible unlabelled VinDr exposure, it is below RAD-DINO everywhere.
-- **RayDINO:** behind Meta's access request form, not probed yet.
-- **So far RAD-DINO is the best public SSL encoder on our tests, and none beats SupProto MCR on overlap or BRAX.**
+- **RayDINO:**
+  - The paper's frozen protocol trains a decoder (linear or 2-layer MLP) on attentive or average pooling, with a
+    156-config grid. Average pooling is the option a linear probe can take.
+  - Pretrained on CheXpert / MIMIC / NIH / PadChest only, so VinDr and BRAX are clean.
+  - Below RAD-DINO everywhere. An attentive pooling head might do better, but that is not our probe.
+- **RAD-DINO is the best public SSL encoder on our tests, and none beats SupProto MCR on overlap or BRAX.**
 
 ## Gotchas found along the way
 
