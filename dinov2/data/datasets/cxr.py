@@ -18,8 +18,8 @@ class CXRPretrain(Dataset):
     with one <dataset name>=<full path to dataset root> token for each dataset the manifest lists. The cache is under
     PROTOSSL_RAD_CACHE_DIR. The target is the index of the image's source dataset in the order given.
 
-    pairs=patient (PCLR, ProtoSSL ECG's positives): only the images of patients with at least two images, each sample
-    the pair (that image, a random other image of its patient), the transform applied to the pair, and the target the
+    pairs=patient (PCLR, as ProtoSSL's PCLRWrapperDataset): sample i is patient i of those with at least two images,
+    a pair of two of their images drawn at random each time, the transform applied to the pair, and the target the
     patient's id (unique across the source datasets).
 
     data_record is what a run records of its data (protossl_rad trainer's key names): the manifest, the sha256 of its
@@ -70,27 +70,23 @@ class CXRPretrain(Dataset):
             offset += int(part.source_ids.max()) + 1
         patients = torch.cat(patients)
         counts = torch.bincount(patients)
-        # the paired images (indices into self.dataset), grouped by patient, and for each its group's start and size
-        # and its position in the group
+        # the paired images (indices into self.dataset) grouped by patient, and per patient (of those with >= 2) its
+        # id, its group's start in self.images and its size
         kept = (counts[patients] >= 2).nonzero().flatten()
         self.images = kept[torch.argsort(patients[kept], stable=True)]
-        self.patients = patients[self.images]
-        _, self.group_sizes = torch.unique_consecutive(self.patients, return_counts=True)
-        group_starts = torch.cumsum(self.group_sizes, 0) - self.group_sizes
-        self.starts = torch.repeat_interleave(group_starts, self.group_sizes)
-        self.sizes = torch.repeat_interleave(self.group_sizes, self.group_sizes)
-        self.positions = torch.arange(len(self.images)) - self.starts
+        self.patients, self.group_sizes = torch.unique_consecutive(patients[self.images], return_counts=True)
+        self.group_starts = torch.cumsum(self.group_sizes, 0) - self.group_sizes
 
-    def partner(self, index: int) -> int:
-        """position (in the paired images) of a random other image of image index's patient"""
-        size = int(self.sizes[index])
-        shift = int(torch.randint(1, size, ()))
-        return int(self.starts[index]) + (int(self.positions[index]) + shift) % size
+    def pair(self, patient: int) -> tuple[int, int]:
+        """two distinct images (indices into self.dataset) of the patient-th patient, drawn uniformly"""
+        start, size = int(self.group_starts[patient]), int(self.group_sizes[patient])
+        first = int(torch.randint(size, ()))
+        second = (first + int(torch.randint(1, size, ()))) % size
+        return int(self.images[start + first]), int(self.images[start + second])
 
     def __getitem__(self, index: int):
         if self.pairs == "patient":
-            pair = (index, self.partner(index))
-            image = tuple(self.dataset[int(self.images[i])]["image"] for i in pair)
+            image = tuple(self.dataset[i]["image"] for i in self.pair(index))
             target = int(self.patients[index])
             if self.transform is not None:
                 image = self.transform(image)
@@ -106,4 +102,4 @@ class CXRPretrain(Dataset):
         return image, target
 
     def __len__(self) -> int:
-        return len(self.images) if self.pairs == "patient" else len(self.dataset)
+        return len(self.patients) if self.pairs == "patient" else len(self.dataset)

@@ -179,9 +179,9 @@ train:
   sinkhorn_knopp_start_iteration: 0
   cell_augmentation: false
   cxr_augmentation: false
-  # ProtoSSL ECG's PCLR positives (needs proto.objective=simclr and CXRPretrain): the two global crops are two images
-  # of the same patient without augmentation (CXRPairViews), patients with one image are left out, and a patient's
-  # other images in the batch are no negatives
+  # ProtoSSL ECG's PCLR positives (needs proto.objective=simclr and CXRPretrain): a sample is a patient, its two global
+  # crops two of their images without augmentation (CXRPairViews); patients with one image are left out. a patient
+  # sampled twice in a batch (at a pass boundary) isn't its own negative
   patient_pairs: false
 student:
   arch: vit_large

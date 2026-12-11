@@ -6,6 +6,7 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 from omegaconf import OmegaConf
 from PIL import Image
 
@@ -157,13 +158,15 @@ def test_patient_pairs(tmp_path, monkeypatch):
     tokens = ":".join(f"{name}={path}" for name, path in paths.items())
     class_, kwargs = _parse_dataset_str(f"CXRPretrain:split=train:pairs=patient:data_manifest={root}:{tokens}")
     dataset = class_(**kwargs)
-    # m4 is pB's only training image (m5 is val): left out. rexgradient's pA is another patient than mimic's
-    assert len(dataset) == 5
+    # one sample per patient: mimic's pA and rexgradient's pA (another patient). m4 is pB's only training image (m5 is
+    # val): left out
+    assert len(dataset) == 2
     record = dataset.data_record
     assert (record["pairs"], record["n_images"], record["n_patients"]) == ("patient", 5, 2)
     patient_of = {"r1": "rex", "r2": "rex", "m1": "mimic", "m2": "mimic", "m3": "mimic"}
     seen, targets = set(), {}
-    for _ in range(30):
+    torch.manual_seed(0)  # the pairs are drawn with torch's RNG
+    for _ in range(60):
         for i in range(len(dataset)):
             (a, b), target = dataset[i]
             a, b = gray(a), gray(b)

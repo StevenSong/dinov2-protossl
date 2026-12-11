@@ -1,8 +1,9 @@
 # ProtoSSL on chest X-rays with ProtoSSL ECG's objective as it was run there (PCLR): SimCLR's NT-Xent on the prototype
-# bank's image-level activation vectors, positives = two images of the same patient (train.patient_pairs), without
-# augmentation (each image through the export's preprocessing: short edge 518, center crop), negatives = the rest of
-# the global batch except the patient's other images. as ProtoSSL HEEDB, patients with one image are left out: mcr-v2's
-# 391,927 training images of patients with >= 2 (SupProto MCR trains on all 491,056). otherwise vitb14_cxr_simclr.yaml.
+# bank's image-level activation vectors, a sample = a patient and two of their images drawn at random
+# (train.patient_pairs), without augmentation (each image through the export's preprocessing: short edge 518, center
+# crop), negatives = the other patients' images in the global batch. as ProtoSSL HEEDB, patients with one image are
+# left out: mcr-v2's 80,966 training patients with >= 2 images (391,927 images; SupProto MCR trains on all 491,056).
+# otherwise vitb14_cxr_simclr.yaml.
 # required on the command line, as vitb14_cxr.yaml:
 #   train.dataset_path=CXRPretrain:split=train:data_manifest=<dir>:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root>
 #   student.pretrained_weights=<path to dinov2_vitb14_pretrain.pth>
@@ -19,9 +20,9 @@ dino:
 ibot:
   loss_weight: 0
   mask_sample_probability: 0
-# schedule: 8 GPUs x 128 = 1024 (128 is what fits an H200), vitb14_cxr.yaml's budget of 24.56M samples (each an image
-# and its partner): an "epoch" of 480 iterations is mcr-v2's 491,056 images' worth, so the paired images come round
-# ~62.7 times. the lr follows from the batch through optim.scaling_rule. on another global batch, change the three keys
+# schedule: 8 GPUs x 128 = 1024 (128 is what fits an H200), vitb14_cxr.yaml's budget of 24.56M samples (each a patient
+# and two of their images): an "epoch" of 480 iterations is mcr-v2's 491,056 images' worth, so each patient comes round
+# ~303 times. the lr follows from the batch through optim.scaling_rule. on another global batch, change the three keys
 # together
 train:
   batch_size_per_gpu: 128
