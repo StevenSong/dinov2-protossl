@@ -129,3 +129,20 @@ class CXRAugmentationDINO(object):
         output["offsets"] = ()
 
         return output
+
+
+class CXRPairViews(object):
+    """
+    ProtoSSL ECG's PCLR views: no augmentation, each image of a (CXRPretrain pairs=patient) pair through the export's
+    preprocessing (protossl_rad.supproto.eval_transform: short edge to global_crops_size, center crop, RAD-DINO
+    normalization), the two images as the two global crops and no local crops
+    """
+
+    def __init__(self, global_crops_size=518):
+        from protossl_rad.supproto import eval_transform
+
+        logger.info(f"Using CXR patient pair views (no augmentation), size {global_crops_size}")
+        self.transform = eval_transform(global_crops_size)
+
+    def __call__(self, images):
+        return {"global_crops": [self.transform(image) for image in images], "local_crops": [], "offsets": ()}

@@ -125,36 +125,57 @@ def _gather_with_grad(x):
     return torch.cat(all_gather(x.contiguous())), dist.get_rank() * x.shape[0]
 
 
-def _nt_xent(z1, z2, temperature):
+@torch.no_grad()
+def _gather(x):
+    # every rank's rows of x in rank order, without gradient
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+        return x
+    out = [torch.empty_like(x) for _ in range(dist.get_world_size())]
+    dist.all_gather(out, x.contiguous())
+    return torch.cat(out)
+
+
+def _nt_xent(z1, z2, temperature, groups=None):
     """
     SimCLR's NT-Xent over the global batch: z1, z2 (B, D) this rank's L2-normalized embeddings of two views of the
-    same B images. each of the 2B local anchors is classified against the other 2N - 1 views of the N images on all
-    ranks, its own other view the positive. -> (the mean loss over the local anchors, diagnostics)
+    same B samples. each of the 2B local anchors is classified against the other 2N - 1 views of the N samples on all
+    ranks, its own other view the positive. groups (B,): e.g. patient ids, other samples of an anchor's group are not
+    its negatives (PCLR: two images of a patient). -> (the mean loss over the local anchors, diagnostics)
     """
     all1, offset = _gather_with_grad(z1)
     all2, _ = _gather_with_grad(z2)
     n_local = z1.shape[0]
     rows = torch.arange(n_local, device=z1.device)
     positives = offset + rows
-    # an anchor's similarity to itself is never a candidate
+    # an anchor's similarity to itself is never a candidate, nor (with groups) its own group's other samples
     self_mask = torch.zeros(n_local, all1.shape[0], dtype=torch.bool, device=z1.device)
     self_mask[rows, positives] = True
+    same_group = self_mask
+    if groups is not None:
+        same_group = groups[:, None] == _gather(groups)[None, :]
+    # cross: the positive stays a candidate, the group's other samples don't
+    cross_mask = same_group & ~self_mask
     losses, accuracy, positive_cos, negative_cos = [], [], [], []
     for anchor, other_all, same_all in ((z1, all2, all1), (z2, all1, all2)):
         cross = anchor @ other_all.T  # (B, N), the positive at column offset + i
-        same = (anchor @ same_all.T).masked_fill(self_mask, float("-inf"))
-        logits = torch.cat((cross, same), dim=1) / temperature
+        same = anchor @ same_all.T
+        candidates = (cross.masked_fill(cross_mask, float("-inf")), same.masked_fill(same_group, float("-inf")))
+        logits = torch.cat(candidates, dim=1) / temperature
         losses.append(F.cross_entropy(logits, positives))
         with torch.no_grad():
             accuracy.append((logits.argmax(1) == positives).float().mean())
             positive_cos.append(cross[rows, positives].mean())
-            negatives = torch.cat((cross.masked_fill(self_mask, float("nan")), same), dim=1)
-            negative_cos.append(negatives[negatives.isfinite()].mean())
+            negatives = logits.clone()
+            negatives[rows, positives] = float("-inf")
+            negative_cos.append(negatives[negatives.isfinite()].mean() * temperature)
     diagnostics = {
         "diag_simclr_accuracy": torch.stack(accuracy).mean(),
         "diag_simclr_positive_cos": torch.stack(positive_cos).mean(),
         "diag_simclr_negative_cos": torch.stack(negative_cos).mean(),
     }
+    if groups is not None:
+        # the global batch's other samples of an anchor's group, left out of its negatives
+        diagnostics["diag_simclr_masked_group_samples"] = (same_group.sum(1) - 1).float().mean()
     return (losses[0] + losses[1]) / 2, diagnostics
 
 
@@ -199,6 +220,8 @@ class SSLMetaArch(nn.Module):
         if cfg.proto.objective not in ("dino", "simclr"):
             raise ValueError(f"proto.objective must be dino or simclr, got {cfg.proto.objective}")
         self.proto_simclr = self.do_proto and cfg.proto.objective == "simclr"
+        if cfg.train.patient_pairs and not self.proto_simclr:
+            raise ValueError("train.patient_pairs are SimCLR positives: set proto.enabled and proto.objective=simclr")
         if cfg.proto.projector not in (False, True, "image"):
             raise ValueError(f"proto.projector must be false, true or image, got {cfg.proto.projector}")
         # which paths of the bank go through a projector
@@ -728,7 +751,9 @@ class SSLMetaArch(nn.Module):
         activations = head_out["global"].float()  # (2B, P), crop-major
         z = activations - activations.mean(-1, keepdim=True) if self.cfg.proto.simclr_center else activations
         z1, z2 = F.normalize(z, dim=-1).chunk(n_global_crops)
-        simclr_loss, simclr_diagnostics = _nt_xent(z1, z2, self.cfg.proto.simclr_temperature)
+        # with train.patient_pairs the two crops are two images of a patient, whose other images aren't negatives
+        patients = images["patients"].to(device, non_blocking=True) if "patients" in images else None
+        simclr_loss, simclr_diagnostics = _nt_xent(z1, z2, self.cfg.proto.simclr_temperature, groups=patients)
         loss_dict["simclr_loss"] = simclr_loss
         loss_dict.update(simclr_diagnostics)
         loss_accumulator = simclr_loss

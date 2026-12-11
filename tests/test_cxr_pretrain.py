@@ -25,14 +25,28 @@ IMAGES = [
 ]
 
 
-def write_manifest(root, role="pretrain"):
-    # a data manifest directory as protossl_rad's builder publishes it, without label sets
+# (dataset, image_id, split, patient_id): patient pA has images in both datasets (two patients: ids are per dataset),
+# pB one training image (m4) and one validation image
+PAIRED_IMAGES = [
+    ("mimic-cxr", "m1", "train", "pA"),
+    ("mimic-cxr", "m2", "train", "pA"),
+    ("mimic-cxr", "m3", "train", "pA"),
+    ("mimic-cxr", "m4", "train", "pB"),
+    ("mimic-cxr", "m5", "val", "pB"),
+    ("rexgradient", "r1", "train", "pA"),
+    ("rexgradient", "r2", "train", "pA"),
+]
+
+
+def write_manifest(root, role="pretrain", images=IMAGES):
+    # a data manifest directory as protossl_rad's builder publishes it, without label sets. images: IMAGES' tuples,
+    # optionally with a patient id (else each image is its own patient)
     root.mkdir()
     rows = [
         {
             "dataset": dataset,
             "image_id": image_id,
-            "patient_id": f"p{image_id}",
+            "patient_id": patient[0] if patient else f"p{image_id}",
             "study_id": f"s{image_id}",
             "split": split,
             "view_raw": "PA",
@@ -42,7 +56,7 @@ def write_manifest(root, role="pretrain"):
             "height": 20,
             "train_subset": None,
         }
-        for dataset, image_id, split in IMAGES
+        for dataset, image_id, split, *patient in images
     ]
     table = pd.DataFrame(rows)
     (root / "data.csv").write_bytes(data_table_bytes(table))
@@ -59,20 +73,28 @@ def write_manifest(root, role="pretrain"):
     return rows, hashlib.sha256(data).hexdigest()
 
 
-@pytest.fixture
-def manifest(tmp_path, monkeypatch):
+def make_manifest(tmp_path, monkeypatch, images=IMAGES):
     monkeypatch.setattr(_image_cache, "CACHE_DIR", str(tmp_path / "cache"))
-    rows, sha256 = write_manifest(tmp_path / "manifest")
+    rows, sha256 = write_manifest(tmp_path / "manifest", images=images)
     paths = {"rexgradient": str(tmp_path / "rex"), "mimic-cxr": str(tmp_path / "mimic")}
-    for r in rows:
+    for i, r in enumerate(rows):
         path = tmp_path / paths[r["dataset"]] / r["rel_path"]
         path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(np.full((r["height"], r["width"]), 7, dtype=np.uint8)).save(path)
+        # each image its own gray value (GRAY[image_id]), so a test can tell which one it got
+        Image.fromarray(np.full((r["height"], r["width"]), GRAY[r["image_id"]], dtype=np.uint8)).save(path)
     # the image cache is built ahead of training (protossl_rad cache_cxr_images); CXRPretrain only reads it
     m = open_data_manifest(str(tmp_path / "manifest"))
     for split in ("train", "val"):
         make_manifest_dataset(m, dataset_paths=paths, split=split, build_cache=True)
     return str(tmp_path / "manifest"), sha256, paths
+
+
+@pytest.fixture
+def manifest(tmp_path, monkeypatch):
+    return make_manifest(tmp_path, monkeypatch)
+
+
+GRAY = {image_id: 10 * (i + 1) for i, (_, image_id, *_) in enumerate(PAIRED_IMAGES)}  # covers IMAGES too
 
 
 def test_images_of_the_split_target_is_source(manifest):
@@ -122,3 +144,46 @@ def test_record_data(tmp_path):
     Data.data_record = {**Data.data_record, "data_manifest_sha256": "b" * 64}
     with pytest.raises(ValueError, match="records"):
         record_data(cfg, Data())
+
+
+def gray(image):
+    # the image's (constant) gray value -> its image_id
+    value = int(np.asarray(image)[0, 0, 0])
+    return next(k for k, v in GRAY.items() if v == value)
+
+
+def test_patient_pairs(tmp_path, monkeypatch):
+    root, _, paths = make_manifest(tmp_path, monkeypatch, images=PAIRED_IMAGES)
+    tokens = ":".join(f"{name}={path}" for name, path in paths.items())
+    class_, kwargs = _parse_dataset_str(f"CXRPretrain:split=train:pairs=patient:data_manifest={root}:{tokens}")
+    dataset = class_(**kwargs)
+    # m4 is pB's only training image (m5 is val): left out. rexgradient's pA is another patient than mimic's
+    assert len(dataset) == 5
+    record = dataset.data_record
+    assert (record["pairs"], record["n_images"], record["n_patients"]) == ("patient", 5, 2)
+    patient_of = {"r1": "rex", "r2": "rex", "m1": "mimic", "m2": "mimic", "m3": "mimic"}
+    seen, targets = set(), {}
+    for _ in range(30):
+        for i in range(len(dataset)):
+            (a, b), target = dataset[i]
+            a, b = gray(a), gray(b)
+            assert a != b and patient_of[a] == patient_of[b], (a, b)
+            targets.setdefault(patient_of[a], set()).add(target)
+            seen.add((a, b))
+    # every other image of the patient is drawn, each patient has one target and the two differ
+    assert seen == {(a, b) for a in patient_of for b in patient_of if a != b and patient_of[a] == patient_of[b]}
+    assert all(len(t) == 1 for t in targets.values()) and len(set.union(*targets.values())) == 2
+    with pytest.raises(ValueError, match="pairs"):
+        CXRPretrain(data_manifest=root, pairs="study", **paths)
+
+
+def test_pair_views():
+    from dinov2.data import CXRPairViews
+
+    views = CXRPairViews(global_crops_size=28)
+    out = views((Image.new("RGB", (40, 30), 50), Image.new("RGB", (30, 60), 200)))
+    assert [v.shape for v in out["global_crops"]] == [(3, 28, 28)] * 2 and out["local_crops"] == []
+    # no augmentation: the same image gives the same view
+    image = Image.fromarray(np.random.default_rng(0).integers(0, 255, (40, 30, 3), dtype=np.uint8))
+    a, b = views((image, image))["global_crops"]
+    assert (a == b).all()

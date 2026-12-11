@@ -783,11 +783,14 @@ def make_simclr_cfg(proto=None):
     return make_cfg(proto={**SIMCLR["proto"], **(proto or {})}, ibot=SIMCLR["ibot"], crops={"local_crops_number": 0})
 
 
-def make_simclr_batch(seed=0):
+def make_simclr_batch(seed=0, patients=None):
+    # patients: a patient id per sample (train.patient_pairs), returned as "patients"
     torch.manual_seed(seed)
     samples = [
         ({"global_crops": [torch.randn(3, GLOBAL, GLOBAL) for _ in range(2)], "local_crops": []}, ())
-        for _ in range(BATCH)
+        if patients is None
+        else ({"global_crops": [torch.randn(3, GLOBAL, GLOBAL) for _ in range(2)], "local_crops": []}, patients[i])
+        for i in range(BATCH)
     ]
     grid = GLOBAL // PATCH
     return collate_data_and_cast(
@@ -797,7 +800,22 @@ def make_simclr_batch(seed=0):
         dtype=torch.half,
         n_tokens=grid * grid,
         mask_generator=MaskingGenerator((grid, grid), max_num_patches=0.5 * grid * grid),
+        with_patients=patients is not None,
     )
+
+
+def nt_xent_reference(z1, z2, temperature, groups=None):
+    # NT-Xent over the 2B x 2B similarities of one batch: rows i and i + B are the two views of sample i; with groups,
+    # a sample's group's other samples (either view) are no candidates
+    z = torch.cat((z1, z2))
+    n = z1.shape[0]
+    group = torch.arange(n) if groups is None else groups
+    group = torch.cat((group, group))
+    positives = torch.cat((torch.arange(n) + n, torch.arange(n)))
+    excluded = group[:, None] == group[None, :]
+    excluded[torch.arange(2 * n), positives] = False
+    logits = (z @ z.T / temperature).masked_fill(excluded, float("-inf"))
+    return F.cross_entropy(logits, positives)
 
 
 def manual_simclr_loss(model, data):
@@ -814,10 +832,9 @@ def manual_simclr_loss(model, data):
         activations = activations - activations.mean(-1, keepdim=True)
     z = F.normalize(activations, dim=-1)  # rows i and i + B: the two crops of image i
     n = z.shape[0] // 2
-    logits = (z @ z.T / cfg.proto.simclr_temperature).masked_fill(torch.eye(2 * n, dtype=torch.bool), float("-inf"))
-    positives = torch.cat((torch.arange(n) + n, torch.arange(n)))
+    z1, z2 = z[:n], z[n:]
     losses = {
-        "simclr_loss": F.cross_entropy(logits, positives),
+        "simclr_loss": nt_xent_reference(z1, z2, cfg.proto.simclr_temperature, data.get("patients")),
         "koleo_loss": model.proto_koleo_loss_weight * bank.koleo_loss(),
         "coherence_loss": cfg.proto.coherence_loss_weight * bank.coherence_loss(cfg.proto.coherence_margin),
     }
@@ -844,14 +861,42 @@ def manual_simclr_loss(model, data):
     ],
 )
 def test_simclr_matches_manual(proto, first_tokens):
-    cfg = make_simclr_cfg(proto)
+    check_simclr_matches_manual(make_simclr_cfg(proto), make_simclr_batch())
+
+
+def test_patient_pairs_match_manual(first_tokens):
+    # samples 0 and 1 are one patient's: not each other's negatives
+    data = make_simclr_batch(patients=[5, 5, 2, 9])
+    assert torch.equal(data["patients"], torch.tensor([5, 5, 2, 9]))
+    model = check_simclr_matches_manual(make_simclr_cfg(), data)
+    loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
+    assert loss_dict["diag_simclr_masked_group_samples"] == 0.5  # 1 for samples 0 and 1, 0 for 2 and 3
+    unmasked = make_simclr_batch(patients=[5, 6, 2, 9])
+    assert torch.equal(unmasked["collated_global_crops"], data["collated_global_crops"])
+    assert loss_dict["simclr_loss"] != model.forward_backward(unmasked, teacher_temp=TEACHER_TEMP)["simclr_loss"]
+
+
+def test_patient_pairs_need_simclr():
+    with pytest.raises(ValueError, match="patient_pairs"):
+        SSLMetaArch(make_cfg(train={"patient_pairs": True}))
+
+
+@pytest.mark.parametrize("groups", [None, [0, 0, 1, 2, 2, 2]])
+def test_nt_xent_matches_reference(groups):
+    torch.manual_seed(1)
+    z1, z2 = F.normalize(torch.randn(6, 5), dim=-1), F.normalize(torch.randn(6, 5), dim=-1)
+    groups = None if groups is None else torch.tensor(groups)
+    loss, _ = dinov2.train.ssl_meta_arch._nt_xent(z1, z2, 0.2, groups)
+    torch.testing.assert_close(loss, nt_xent_reference(z1, z2, 0.2, groups))
+
+
+def check_simclr_matches_manual(cfg, data):
     model, reference = make_model(cfg), make_model(cfg)
 
     def no_teacher(*args, **kwargs):
         raise AssertionError("the SimCLR objective runs no teacher")
 
     model.teacher.backbone.forward = no_teacher
-    data = make_simclr_batch()
     loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
     total, expected = manual_simclr_loss(reference, data)
     total.backward()
@@ -869,6 +914,7 @@ def test_simclr_matches_manual(proto, first_tokens):
             p.grad, ref, atol=max(1e-5, 1e-6 * float(ref.abs().max())), rtol=1e-5, msg=lambda m: f"{name}: {m}"
         )
     assert all(p.grad is None for p in model.teacher.parameters())
+    return model
 
 
 def test_simclr_diagnostics():
@@ -936,29 +982,33 @@ def test_simclr_invalid_configs(overrides):
         SSLMetaArch(make_cfg(**merged))
 
 
-def _nt_xent_worker(rank, world_size, init_file, z1, z2, out_dir):
+def _nt_xent_worker(rank, world_size, init_file, z1, z2, groups, out_dir):
     torch.distributed.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
     n = z1.shape[0] // world_size
     local1 = z1[rank * n : (rank + 1) * n].clone().requires_grad_()
     local2 = z2[rank * n : (rank + 1) * n].clone().requires_grad_()
-    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(local1, local2, 0.2)
+    local_groups = None if groups is None else groups[rank * n : (rank + 1) * n]
+    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(local1, local2, 0.2, local_groups)
     loss.backward()
     torch.save({"loss": loss.detach(), "g1": local1.grad, "g2": local2.grad, **diag}, f"{out_dir}/{rank}.pt")
     torch.distributed.destroy_process_group()
 
 
-def test_nt_xent_negatives_from_every_rank(tmp_path):
+# group 1 spans both ranks
+@pytest.mark.parametrize("groups", [None, [0, 1, 2, 1, 3, 3]])
+def test_nt_xent_negatives_from_every_rank(tmp_path, groups):
     # two ranks of 3 images each = one process with all 6: the mean of the ranks' losses is the global loss, and each
     # rank's gradient (summed over both ranks' losses, before FSDP's average over 2 ranks) is twice its rows' share
     world_size, n = 2, 6
     torch.manual_seed(0)
     z1, z2 = F.normalize(torch.randn(n, 5), dim=-1), F.normalize(torch.randn(n, 5), dim=-1)
+    groups = None if groups is None else torch.tensor(groups)
     torch.multiprocessing.spawn(
-        _nt_xent_worker, args=(world_size, tmp_path / "init", z1, z2, tmp_path), nprocs=world_size
+        _nt_xent_worker, args=(world_size, tmp_path / "init", z1, z2, groups, tmp_path), nprocs=world_size
     )
     ranks = [torch.load(tmp_path / f"{r}.pt") for r in range(world_size)]
     full1, full2 = z1.clone().requires_grad_(), z2.clone().requires_grad_()
-    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(full1, full2, 0.2)
+    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(full1, full2, 0.2, groups)
     loss.backward()
     torch.testing.assert_close(torch.stack([r["loss"] for r in ranks]).mean(), loss.detach())
     torch.testing.assert_close(torch.cat([r["g1"] for r in ranks]), world_size * full1.grad)

@@ -17,6 +17,7 @@ import torch
 
 from dinov2.data import SamplerType, make_data_loader, make_dataset
 from dinov2.data import collate_data_and_cast, DataAugmentationDINO, CellAugmentationDINO, CXRAugmentationDINO, MaskingGenerator
+from dinov2.data import CXRPairViews
 import dinov2.distributed as distributed
 from dinov2.fsdp import FSDPCheckpointer
 from dinov2.logging import MetricLogger
@@ -234,7 +235,9 @@ def do_train(cfg, model, resume=False):
         max_num_patches=0.5 * img_size // patch_size * img_size // patch_size,
     )
 
-    if cfg.train.cell_augmentation:
+    if cfg.train.patient_pairs:
+        data_transform = CXRPairViews(global_crops_size=cfg.crops.global_crops_size)
+    elif cfg.train.cell_augmentation:
         data_transform = CellAugmentationDINO(
             cfg.crops.global_crops_scale,
             cfg.crops.local_crops_scale,
@@ -261,6 +264,11 @@ def do_train(cfg, model, resume=False):
 
     # ProtoSSL: per-source centering needs each sample's source dataset, the dataset's target (CXRPretrain only)
     per_source = cfg.train.centering == "sinkhorn_knopp_per_source"
+    # ProtoSSL's PCLR positives: the target is the patient (CXRPretrain pairs=patient), whose other images aren't
+    # negatives
+    patient_pairs = cfg.train.patient_pairs
+    if patient_pairs and per_source:
+        raise ValueError("train.patient_pairs and train.centering=sinkhorn_knopp_per_source both need the target")
     collate_fn = partial(
         collate_data_and_cast,
         mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
@@ -269,14 +277,20 @@ def do_train(cfg, model, resume=False):
         mask_generator=mask_generator,
         dtype=inputs_dtype,
         with_sources=per_source,
+        with_patients=patient_pairs,
     )
 
     # setup data loader
 
+    dataset_str = cfg.train.dataset_path
+    if patient_pairs:
+        if not dataset_str.startswith("CXRPretrain:"):
+            raise ValueError("train.patient_pairs pairs the images of CXRPretrain's patients")
+        dataset_str += ":pairs=patient"
     dataset = make_dataset(
-        dataset_str=cfg.train.dataset_path,
+        dataset_str=dataset_str,
         transform=data_transform,
-        target_transform=None if per_source else lambda _: (),
+        target_transform=None if per_source or patient_pairs else lambda _: (),
     )
     record_data(cfg, dataset)
     # sampler_type = SamplerType.INFINITE
