@@ -1,0 +1,50 @@
+# ProtoSSL on chest X-rays with ProtoSSL ECG's objective: SimCLR's NT-Xent on the prototype bank's image-level
+# activation vectors (proto.objective=simclr), positives = the two global crops of an image (RAD-DINO's
+# augmentations, as vitb14_cxr.yaml), negatives = every other crop of the global batch. no teacher targets, local
+# crops, masking or standard heads. otherwise vitb14_cxr.yaml's model, bank regularizers, data and image budget.
+# required on the command line, as vitb14_cxr.yaml:
+#   train.dataset_path=CXRPretrain:split=train:data_manifest=<dir>:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root>
+#   student.pretrained_weights=<path to dinov2_vitb14_pretrain.pth>
+proto:
+  enabled: true
+  objective: simclr
+  simclr_temperature: 0.1
+  # vitb14_cxr.yaml's bank regularizers (see there); proto.logit_scale is unused by simclr
+  token_koleo_loss_weight: 0.1
+  coherence_margin: 0.3
+  subprototype_max_cos: 0.9
+dino:
+  koleo_loss_weight: 0  # the bank's KoLeo is proto.koleo_loss_weight
+ibot:
+  loss_weight: 0
+  mask_sample_probability: 0
+# schedule: the global batch sets the negatives, so as large as fits: 8 GPUs x 128 = 1024 for 50 epochs of mcr-v2's
+# 491,056 training images (ceil(491,056 / 1024) = 480 iterations each), vitb14_cxr.yaml's 24.56M images seen.
+# the lr follows from the batch through optim.scaling_rule. on another global batch, change the three keys together
+train:
+  batch_size_per_gpu: 128
+  dataset_path: REQUIRED_ON_COMMAND_LINE
+  OFFICIAL_EPOCH_LENGTH: 480
+  num_workers: 24
+  cxr_augmentation: true
+student:
+  arch: vit_base
+  patch_size: 14
+  block_chunks: 4
+  drop_path_rate: 0.0
+  pretrained_weights: REQUIRED_ON_COMMAND_LINE
+  pretrained_weights_sha256: 0b8b82f85de91b424aded121c7e1dcc2b7bc6d0adeea651bf73a13307fad8c73
+optim:
+  epochs: 50
+  warmup_epochs: 5
+  base_lr: 1.0e-03
+crops:
+  global_crops_size: 518
+  local_crops_size: 196  # unused (no local crops)
+  global_crops_scale:
+  - 0.50
+  - 1.00
+  local_crops_number: 0
+evaluation:
+  # a teacher checkpoint every 2 epochs; it must divide OFFICIAL_EPOCH_LENGTH x epochs (slurm/train.sh exports the last)
+  eval_period_iterations: 960

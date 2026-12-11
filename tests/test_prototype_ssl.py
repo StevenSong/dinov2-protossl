@@ -773,3 +773,196 @@ def test_cluster_loss_raises_target_similarity():
         torch.testing.assert_close(loss_dict["cluster_loss"], -loss_dict["diag_cluster_similarity"])
         opt.step()
     assert loss_dict["diag_cluster_similarity"] > first + 0.05
+
+
+# proto.objective=simclr: no local crops, no masking, no iBOT
+SIMCLR = {"proto": {"objective": "simclr"}, "ibot": {"loss_weight": 0, "mask_sample_probability": 0}}
+
+
+def make_simclr_cfg(proto=None):
+    return make_cfg(proto={**SIMCLR["proto"], **(proto or {})}, ibot=SIMCLR["ibot"], crops={"local_crops_number": 0})
+
+
+def make_simclr_batch(seed=0):
+    torch.manual_seed(seed)
+    samples = [
+        ({"global_crops": [torch.randn(3, GLOBAL, GLOBAL) for _ in range(2)], "local_crops": []}, ())
+        for _ in range(BATCH)
+    ]
+    grid = GLOBAL // PATCH
+    return collate_data_and_cast(
+        samples,
+        mask_ratio_tuple=(0.1, 0.5),
+        mask_probability=0,
+        dtype=torch.half,
+        n_tokens=grid * grid,
+        mask_generator=MaskingGenerator((grid, grid), max_num_patches=0.5 * grid * grid),
+    )
+
+
+def manual_simclr_loss(model, data):
+    # the SimCLR objective written out: NT-Xent over the 2B x 2B similarities of one batch, plus the bank regularizers
+    cfg, bank = model.cfg, model.student.dino_head.last_layer
+    out = model.student.backbone(data["collated_global_crops"])
+    tokens = subtract_cls(out["x_norm_clstoken"], out["x_norm_patchtokens"])
+    bank_tokens = tokens
+    if cfg.proto.backbone_grad_scale != 1:
+        bank_tokens = tokens.clone()
+        bank_tokens.register_hook(lambda g: g * cfg.proto.backbone_grad_scale)
+    activations = bank(bank_tokens, (GLOBAL // PATCH,) * 2).activations.float()
+    if cfg.proto.simclr_center:
+        activations = activations - activations.mean(-1, keepdim=True)
+    z = F.normalize(activations, dim=-1)  # rows i and i + B: the two crops of image i
+    n = z.shape[0] // 2
+    logits = (z @ z.T / cfg.proto.simclr_temperature).masked_fill(torch.eye(2 * n, dtype=torch.bool), float("-inf"))
+    positives = torch.cat((torch.arange(n) + n, torch.arange(n)))
+    losses = {
+        "simclr_loss": F.cross_entropy(logits, positives),
+        "koleo_loss": model.proto_koleo_loss_weight * bank.koleo_loss(),
+        "coherence_loss": cfg.proto.coherence_loss_weight * bank.coherence_loss(cfg.proto.coherence_margin),
+    }
+    if cfg.proto.subprototype_max_cos is not None:
+        losses["separation_loss"] = cfg.proto.separation_loss_weight * bank.separation_loss(
+            cfg.proto.subprototype_max_cos
+        )
+    if cfg.proto.token_koleo_loss_weight > 0:
+        sampled = tokens[:, : cfg.proto.token_koleo_tokens_per_image]  # first_tokens
+        losses["token_koleo_loss"] = cfg.proto.token_koleo_loss_weight * sum(
+            KoLeoLoss()(crop.flatten(0, 1)) for crop in sampled.chunk(2)
+        )
+    return sum(losses.values()), losses
+
+
+@pytest.mark.parametrize(
+    "proto",
+    [
+        {},
+        {"simclr_center": False},
+        {"simclr_temperature": 0.5, "token_koleo_loss_weight": 0.5, "token_koleo_tokens_per_image": 3},
+        {"subprototype_max_cos": -0.05, "separation_loss_weight": 0.5, "coherence_margin": 0.3},
+        {"backbone_grad_scale": 0.3, "koleo_loss_weight": 0.25},
+    ],
+)
+def test_simclr_matches_manual(proto, first_tokens):
+    cfg = make_simclr_cfg(proto)
+    model, reference = make_model(cfg), make_model(cfg)
+
+    def no_teacher(*args, **kwargs):
+        raise AssertionError("the SimCLR objective runs no teacher")
+
+    model.teacher.backbone.forward = no_teacher
+    data = make_simclr_batch()
+    loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
+    total, expected = manual_simclr_loss(reference, data)
+    total.backward()
+    assert {k for k in loss_dict if not k.startswith("diag_")} == set(expected)
+    for k, v in expected.items():
+        torch.testing.assert_close(loss_dict[k], v, msg=k)
+    named_ref = dict(reference.student.named_parameters())
+    for name, p in model.student.named_parameters():
+        ref = named_ref[name].grad
+        if name == "backbone.mask_token":  # no masking
+            assert ref is None and p.grad is None
+            continue
+        assert ref is not None and ref.abs().sum() > 0, name
+        torch.testing.assert_close(
+            p.grad, ref, atol=max(1e-5, 1e-6 * float(ref.abs().max())), rtol=1e-5, msg=lambda m: f"{name}: {m}"
+        )
+    assert all(p.grad is None for p in model.teacher.parameters())
+
+
+def test_simclr_diagnostics():
+    model = make_model(make_simclr_cfg())
+    loss_dict = model.forward_backward(make_simclr_batch(), teacher_temp=TEACHER_TEMP)
+    diag = {k for k in loss_dict if k.startswith("diag_")}
+    assert {
+        "diag_simclr_accuracy",
+        "diag_simclr_positive_cos",
+        "diag_simclr_negative_cos",
+        "diag_token_alignment",
+        "diag_bank_batch_winners",
+        "diag_activation_effective_rank",
+        "diag_bank_within_cos",
+    } <= diag
+    assert all(torch.isfinite(loss_dict[k]) and not loss_dict[k].requires_grad for k in diag)
+    assert 0 <= loss_dict["diag_simclr_accuracy"] <= 1
+    for k in ("diag_simclr_positive_cos", "diag_simclr_negative_cos"):
+        assert -1 - 1e-5 <= loss_dict[k] <= 1 + 1e-5
+    assert 1 - 1e-4 <= loss_dict["diag_activation_effective_rank"] <= BATCH + 1e-4
+
+
+def test_simclr_diagnostics_values():
+    # two images, crops (a, b) and (a', b'): accuracy, positive and negative cosines as written out
+    z1 = F.normalize(torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), dim=-1)
+    z2 = F.normalize(torch.tensor([[1.0, 0.1, 0.0], [1.0, 0.2, 0.0]]), dim=-1)
+    _, diag = dinov2.train.ssl_meta_arch._nt_xent(z1, z2, 0.1)
+    cross = z1 @ z2.T
+    torch.testing.assert_close(diag["diag_simclr_positive_cos"], cross.diag().mean())
+    # each anchor's negatives: the other image's two crops
+    negatives = torch.stack([cross[0, 1], (z1[0] @ z1[1]), cross[1, 0], (z1[1] @ z1[0])])
+    negatives = torch.cat((negatives, torch.stack([cross[1, 0], z2[0] @ z2[1], cross[0, 1], z2[1] @ z2[0]])))
+    torch.testing.assert_close(diag["diag_simclr_negative_cos"], negatives.mean())
+    # image 1's crop b' sits nearer a than b: anchors a (-> a'), a' (-> a) and b' (-> b) are right only for a, a'
+    torch.testing.assert_close(diag["diag_simclr_accuracy"], torch.tensor(0.5))
+
+
+def test_collate_without_local_crops():
+    data = make_simclr_batch()
+    assert data["collated_local_crops"].shape == (0, 3, GLOBAL, GLOBAL)
+    assert data["collated_global_crops"].shape == (2 * BATCH, 3, GLOBAL, GLOBAL)
+    assert not data["collated_masks"].any()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"proto": {"objective": "swav"}},
+        {"crops": {"local_crops_number": 2}},
+        {"ibot": {"loss_weight": 1.0}},
+        {"ibot": {"mask_sample_probability": 0.5}},
+        {"proto": {"cls_head": True}},
+        {"proto": {"patch_ibot_head": True}},
+        {"proto": {"projector": "image"}},
+        {"proto": {"image_standardize": True}},
+        {"proto": {"cluster_loss_weight": 0.8}},
+        {"proto": {"simclr_temperature": 0}},
+        {"proto": {"backbone_grad_scale": 0}},  # nothing else would train the backbone
+    ],
+)
+def test_simclr_invalid_configs(overrides):
+    base = {"proto": SIMCLR["proto"], "ibot": SIMCLR["ibot"], "crops": {"local_crops_number": 0}}
+    merged = OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
+    with pytest.raises(ValueError):
+        SSLMetaArch(make_cfg(**merged))
+
+
+def _nt_xent_worker(rank, world_size, init_file, z1, z2, out_dir):
+    torch.distributed.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    n = z1.shape[0] // world_size
+    local1 = z1[rank * n : (rank + 1) * n].clone().requires_grad_()
+    local2 = z2[rank * n : (rank + 1) * n].clone().requires_grad_()
+    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(local1, local2, 0.2)
+    loss.backward()
+    torch.save({"loss": loss.detach(), "g1": local1.grad, "g2": local2.grad, **diag}, f"{out_dir}/{rank}.pt")
+    torch.distributed.destroy_process_group()
+
+
+def test_nt_xent_negatives_from_every_rank(tmp_path):
+    # two ranks of 3 images each = one process with all 6: the mean of the ranks' losses is the global loss, and each
+    # rank's gradient (summed over both ranks' losses, before FSDP's average over 2 ranks) is twice its rows' share
+    world_size, n = 2, 6
+    torch.manual_seed(0)
+    z1, z2 = F.normalize(torch.randn(n, 5), dim=-1), F.normalize(torch.randn(n, 5), dim=-1)
+    torch.multiprocessing.spawn(
+        _nt_xent_worker, args=(world_size, tmp_path / "init", z1, z2, tmp_path), nprocs=world_size
+    )
+    ranks = [torch.load(tmp_path / f"{r}.pt") for r in range(world_size)]
+    full1, full2 = z1.clone().requires_grad_(), z2.clone().requires_grad_()
+    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(full1, full2, 0.2)
+    loss.backward()
+    torch.testing.assert_close(torch.stack([r["loss"] for r in ranks]).mean(), loss.detach())
+    torch.testing.assert_close(torch.cat([r["g1"] for r in ranks]), world_size * full1.grad)
+    torch.testing.assert_close(torch.cat([r["g2"] for r in ranks]), world_size * full2.grad)
+    torch.testing.assert_close(
+        torch.stack([r["diag_simclr_accuracy"] for r in ranks]).mean(), diag["diag_simclr_accuracy"]
+    )

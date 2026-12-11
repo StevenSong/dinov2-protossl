@@ -73,6 +73,15 @@ ibot:
 proto:
   # ProtoSSL: a ProtoViT prototype bank (on CLS-subtracted patch tokens) replaces the DINO and iBOT heads
   enabled: false
+  # the bank's training objective: "dino" (DINOv2's DINO / iBOT losses on the bank, the keys below) or "simclr"
+  # (ProtoSSL ECG's): SimCLR's NT-Xent on the image-level activation vectors of the two global crops, negatives
+  # from every rank's batch, no teacher targets. simclr keeps the bank regularizers (KoLeo, coherence, separation,
+  # token KoLeo) and takes no local crops, masking, projector, standard heads or image-level target options
+  objective: dino
+  simclr_temperature: 0.1
+  # with simclr: each image's activations are centered over the prototypes before the cosine (so it is their
+  # correlation): every image shares most of its activation value, which leaves raw cosines all near one
+  simclr_center: true
   n_prototypes: 2048
   n_subprototypes: 4
   radius: 1

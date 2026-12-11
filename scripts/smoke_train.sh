@@ -3,17 +3,23 @@
 # CUDA_VISIBLE_DEVICES (torchrun, one node), then the export of the last teacher checkpoint and check_export.py on it.
 # In the dev container, on a slurm/dev-gpu.sh lease:
 #
-#   slurm/with-gpu.sh scripts/smoke_train.sh <new output dir> \
+#   slurm/with-gpu.sh scripts/smoke_train.sh <new output dir> [--config-file <yaml>] \
 #     train.dataset_path=CXRPretrain:split=train:data_manifest=<dir>:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root> \
 #     student.pretrained_weights=/opt/gpudata/models/dinov2/dinov2_vitb14_pretrain.pth [key=value ...]
 #
 # 3 epochs of 10 iterations: lr warmup and the frozen bank (optim.freeze_last_layer_epochs) in the first, a teacher
-# checkpoint every 10. Later key=value pairs override these.
+# checkpoint every 10. Later key=value pairs override these. The config defaults to
+# dinov2/configs/train/vitb14_cxr.yaml.
 set -euo pipefail
 
-usage="usage: scripts/smoke_train.sh <new output dir> key=value ..."
+usage="usage: scripts/smoke_train.sh <new output dir> [--config-file <yaml>] key=value ..."
 out=${1:?$usage}
 shift
+config=dinov2/configs/train/vitb14_cxr.yaml
+if [[ ${1:-} == --config-file ]]; then
+  config=${2:?$usage}
+  shift 2
+fi
 # train.py would resume from an existing output dir
 [[ ! -e $out ]] || { echo "$out exists, give a new output dir" >&2; exit 1; }
 cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
@@ -38,7 +44,7 @@ overrides+=(train.num_workers=$workers)
 echo "${#gpus[@]} GPU(s) x train.batch_size_per_gpu, $(nproc) CPUs, $workers DataLoader workers per GPU"
 
 torchrun --standalone --nproc-per-node "${#gpus[@]}" dinov2/train/train.py \
-  --config-file dinov2/configs/train/vitb14_cxr.yaml --output-dir "$out" "${overrides[@]}" "$@"
+  --config-file "$config" --output-dir "$out" "${overrides[@]}" "$@"
 
 last=$(find "$out/eval" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
 [[ -n $last ]] || { echo "no teacher checkpoint under $out/eval" >&2; exit 1; }
@@ -50,7 +56,7 @@ python dinov2/train/check_export.py \
   --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --export "$export_file"
 
 # The last logged metrics, and the full run's time at this per-GPU speed (more GPUs add communication).
-python - "$out" <<'EOF'
+python - "$out" "$config" <<'EOF'
 import json, sys
 from omegaconf import OmegaConf
 
@@ -60,7 +66,7 @@ with open(f"{out}/training_metrics.json") as f:
 for key, value in last.items():
     print(f"{key}: {value:.4g}")
 compute = last["iter_time"] - last["data_time"]
-cfg, full = OmegaConf.load(f"{out}/config.yaml"), OmegaConf.load("dinov2/configs/train/vitb14_cxr.yaml")
+cfg, full = OmegaConf.load(f"{out}/config.yaml"), OmegaConf.load(sys.argv[2])
 iters = full.optim.epochs * full.train.OFFICIAL_EPOCH_LENGTH
 print(f"compute {compute:.3f} s/iteration (iter_time - data_time) at {cfg.train.batch_size_per_gpu}/GPU"
       f" -> {iters} iterations take >= {compute * iters / 3600:.1f} h if data loading keeps up")
