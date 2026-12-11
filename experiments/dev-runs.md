@@ -328,6 +328,41 @@ Arms: 8k, 1 x 80, the round 6-10 schedule, on E1: E1c (same-code control, the on
 - **Decision:** the cluster term is rejected. Pulling prototypes closer to real tokens does not close the gap to
   SupProto, at least within 8k iterations.
 
+## External SSL encoders (`external/`, 2026-12-11)
+
+Question: does any public self-supervised CXR encoder probe better than SupProto MCR? Each model gets the feature
+extraction its authors recommend. The probe is ours for every model: VinDr + BRAX, C=5e-4, test macro AUROC.
+`external/external_probe.py` holds one adapter per model. The control is RAD-DINO through the same script, which
+reproduces round 8's numbers exactly (VinDr 0.927 / 0.927, BRAX 0.806).
+
+| model | features (authors') | VinDr overlap | VinDr non-overlap | BRAX |
+|---|---|---|---|---|
+| SupProto MCR (round 8) | bank / cls+mean | 0.943 / 0.939 | 0.917 / 0.915 | - / 0.849 |
+| RAD-DINO | cls+mean (ours) / cls (model card `pooler_output`) | 0.927 / 0.924 | 0.927 / 0.928 | 0.806 / 0.812 |
+| RadJEPA (HF b344f9f, `encoder`) | mean final-norm token, 224, ImageNet norm | 0.617 | 0.674 | 0.661 |
+| EVA-X-B (HF MapleF/eva_x 35ddcd6) | fc_norm(mean token), Resize 256 bicubic + crop 224, their mean/std | 0.912 | 0.914 | 0.804 |
+| CheXFound ViT-L/16 (Drive `teacher_checkpoint.pth`, sha256 839de84b...0909) | final-norm CLS of last 4 blocks, 512 bicubic, per-image min-max + ImageNet norm | 0.888 | 0.911 | 0.798 |
+
+- **RadJEPA:**
+  - Config sweep: {224, 518} x {ImageNet, CXR} normalization all land at 0.62-0.64 / 0.64-0.68 / 0.66-0.68.
+  - The adapter matches the HF `modeling_radjepa.py` forward exactly (max diff 0). `target_encoder` is about the same
+    as `encoder` (mean abs weight diff 3e-5).
+  - Within-image token cosine is about 0.9 in blocks 7-12.
+  - This is nowhere near the paper's claim (VinDr AUPRC 55.2 > RAD-DINO 52.8). The released checkpoint
+    (epoch 300, batch 128, world size 1; its card is RAD-DINO's card copied) is probably not the one evaluated.
+    Dropped.
+- **EVA-X-B:**
+  - Trained 600 epochs of MIM on MIMIC + CheXpert + NIH (520k images, no BRAX / VinDr / PadChest).
+  - Its MIM target is MGCA-ViT-B/16, an image-report contrastive model, so EVA-X is not text-free.
+  - The authors' recipe lands just under RAD-DINO on all three tests (-0.015 / -0.013 / -0.002).
+- **CheXFound:**
+  - The features are what their linear eval defaults to and selects (`results_eval_linear.json`: `blocks=4:avgpool=False`).
+  - The Drive files are dated 2024-12-16, before arXiv v1. That suggests the CXR-1M model, whose corpus (v1 Table I) includes
+    all 18k VinDr-CXR images and BRAX. v2 retrains without VinDr.
+  - Even with possible unlabelled VinDr exposure, it is below RAD-DINO everywhere.
+- **RayDINO:** behind Meta's access request form, not probed yet.
+- **So far RAD-DINO is the best public SSL encoder on our tests, and none beats SupProto MCR on overlap or BRAX.**
+
 ## Gotchas found along the way
 
 - `train.py` resume fails under torch >= 2.6 `weights_only` (numpy scalars in our checkpoints). The workaround is
