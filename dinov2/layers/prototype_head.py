@@ -63,7 +63,8 @@ class PrototypeHead(nn.Module):
             )
         self.simclr_log_logit_scale = None
         if simclr_logit_scale_init is not None:
-            self.simclr_log_logit_scale = nn.Parameter(torch.tensor(float(simclr_logit_scale_init)).log())
+            # (1,): FSDP takes no scalar parameters
+            self.simclr_log_logit_scale = nn.Parameter(torch.tensor([float(simclr_logit_scale_init)]).log())
         self.simclr_max_logit_scale = simclr_max_logit_scale
 
     def forward(
@@ -116,7 +117,7 @@ class PrototypeHead(nn.Module):
                 out[f"{name}_simclr"] = activations if projector is None else projector(activations)
             if self.simclr_log_logit_scale is not None:
                 # clamped in the forward: past the cap it gets no gradient and stays
-                out["simclr_logit_scale"] = self.simclr_log_logit_scale.exp().clamp(max=self.simclr_max_logit_scale)
+                out["simclr_logit_scale"] = self.simclr_log_logit_scale[0].exp().clamp(max=self.simclr_max_logit_scale)
         if regularize:
             out["koleo"] = bank.koleo_loss()
             out["coherence"] = bank.coherence_loss(coherence_margin)

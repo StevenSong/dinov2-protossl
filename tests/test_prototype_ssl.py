@@ -1061,7 +1061,8 @@ def test_simclr_head_parts():
     head = model.student.dino_head
     linears = [m for m in head.simclr_projector if isinstance(m, nn.Linear)]
     assert [(m.in_features, m.out_features) for m in linears] == [(8, 8), (8, 4)]
-    torch.testing.assert_close(head.simclr_log_logit_scale.exp(), torch.tensor(1 / 0.07))
+    # (1,): FSDP takes no scalar parameters
+    torch.testing.assert_close(head.simclr_log_logit_scale.exp(), torch.tensor([1 / 0.07]))
     loss_dict = model.forward_backward(make_simclr_batch(), teacher_temp=TEACHER_TEMP)
     torch.testing.assert_close(loss_dict["diag_simclr_temperature"], torch.tensor(0.07))
     assert head.simclr_log_logit_scale.grad is not None
@@ -1085,7 +1086,7 @@ def test_simclr_logit_scale_cap():
         head.simclr_log_logit_scale.fill_(math.log(50.0))
     loss_dict = model.forward_backward(make_simclr_batch(), teacher_temp=TEACHER_TEMP)
     torch.testing.assert_close(loss_dict["diag_simclr_temperature"], torch.tensor(1 / 20))
-    assert head.simclr_log_logit_scale.grad == 0
+    assert head.simclr_log_logit_scale.grad.item() == 0
     # below it, unchanged
     cfg = make_simclr_cfg(learnable)
     assert cfg.proto.simclr_max_logit_scale == 100
