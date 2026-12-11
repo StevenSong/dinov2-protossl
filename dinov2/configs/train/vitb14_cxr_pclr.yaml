@@ -10,8 +10,14 @@
 proto:
   enabled: true
   objective: simclr
-  simclr_temperature: 0.1
-  # vitb14_cxr.yaml's bank regularizers (see there); proto.logit_scale is unused by simclr
+  # ProtoSSL ECG's PrototypeContraster: a projector on the raw activations (P -> P -> P / 2), its NT-Xent at a
+  # learnable temperature from 0.07, the two views' losses summed
+  simclr_projector: true
+  simclr_temperature: 0.07
+  simclr_learnable_temperature: true
+  simclr_center: false
+  # the ProtoViT bank's regularizers as vitb14_cxr.yaml's (ProtoSSL ECG's single-vector prototypes had KoLeo only);
+  # proto.logit_scale is unused by simclr
   token_koleo_loss_weight: 0.1
   coherence_margin: 0.3
   subprototype_max_cos: 0.9

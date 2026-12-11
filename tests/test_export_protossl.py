@@ -164,3 +164,23 @@ def test_export_rejects_mismatched_checkpoints():
     # the checkpoint has LayerScale, the config doesn't
     with pytest.raises(RuntimeError, match="Unexpected key"):
         export_protossl(make_cfg(student={"layerscale": None}), state_dict)
+
+
+def test_export_pclr_run():
+    # vitb14_cxr_pclr.yaml's options: the SimCLR projector and logit scale are training only, and the pair views
+    # normalize as cxr_augmentation (which the run leaves off)
+    simclr = {
+        "proto": {"objective": "simclr", "simclr_projector": True, "simclr_learnable_temperature": True},
+        "ibot": {"loss_weight": 0, "mask_sample_probability": 0},
+        "crops": {"local_crops_number": 0},
+    }
+    cfg = make_cfg(train={"cxr_augmentation": False, "patient_pairs": True}, **simclr)
+    state_dict = make_teacher(cfg).state_dict()
+    prefixes = ("dino_head.simclr_projector.", "dino_head.simclr_log_logit_scale")
+    assert all(any(k.startswith(p) for k in state_dict) for p in prefixes)
+    exported = export_protossl(cfg, state_dict)
+    assert exported["preprocessing"]["mean"] == list(RAD_DINO_MEAN)
+    assert exported["preprocessing"]["std"] == list(RAD_DINO_STD)
+    plain = export_protossl(make_cfg(), {k: v for k, v in state_dict.items() if not k.startswith(prefixes)})
+    for key in ("backbone", "prototypes", "vit", "prototype_bank", "preprocessing"):
+        assert str(exported[key]) == str(plain[key]), key

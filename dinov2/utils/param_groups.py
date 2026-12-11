@@ -77,7 +77,9 @@ def get_params_groups_with_decay(model, lr_decay_rate=1.0, patch_embed_lr_mult=1
         if "last_layer" in name:
             d.update({"is_last_layer": True})
 
-        if name.endswith(".bias") or "norm" in name or "gamma" in name:
+        # ProtoSSL: nor the SimCLR objective's learnable logit scale (as CLIP's): decay would pull its log to 0, a
+        # temperature of 1
+        if name.endswith(".bias") or "norm" in name or "gamma" in name or "simclr_log_logit_scale" in name:
             d.update({"wd_multiplier": 0.0})
 
         if "patch_embed" in name:

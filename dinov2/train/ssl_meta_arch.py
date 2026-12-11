@@ -135,12 +135,14 @@ def _gather(x):
     return torch.cat(out)
 
 
-def _nt_xent(z1, z2, temperature, groups=None):
+def _nt_xent(z1, z2, logit_scale, groups=None):
     """
     SimCLR's NT-Xent over the global batch: z1, z2 (B, D) this rank's L2-normalized embeddings of two views of the
-    same B samples. each of the 2B local anchors is classified against the other 2N - 1 views of the N samples on all
-    ranks, its own other view the positive. groups (B,): e.g. patient ids, other samples of an anchor's group are not
-    its negatives (PCLR: two images of a patient). -> (the mean loss over the local anchors, diagnostics)
+    same B samples, cosines multiplied by logit_scale (1 / temperature; a float or a learnable scalar). each of the 2B
+    local anchors is classified against the other 2N - 1 views of the N samples on all ranks, its own other view the
+    positive. groups (B,): e.g. patient ids, other samples of an anchor's group are not its negatives (PCLR: two
+    images of a patient). -> (the loss, diagnostics); the loss is, as ProtoSSL ECG's, the sum of the two views' mean
+    losses over the local anchors
     """
     all1, offset = _gather_with_grad(z1)
     all2, _ = _gather_with_grad(z2)
@@ -159,15 +161,19 @@ def _nt_xent(z1, z2, temperature, groups=None):
     for anchor, other_all, same_all in ((z1, all2, all1), (z2, all1, all2)):
         cross = anchor @ other_all.T  # (B, N), the positive at column offset + i
         same = anchor @ same_all.T
-        candidates = (cross.masked_fill(cross_mask, float("-inf")), same.masked_fill(same_group, float("-inf")))
-        logits = torch.cat(candidates, dim=1) / temperature
+        # scaled before masking: a learnable scale's gradient would read 0 x -inf
+        cross_logits = (cross * logit_scale).masked_fill(cross_mask, float("-inf"))
+        same_logits = (same * logit_scale).masked_fill(same_group, float("-inf"))
+        logits = torch.cat((cross_logits, same_logits), dim=1)
         losses.append(F.cross_entropy(logits, positives))
         with torch.no_grad():
             accuracy.append((logits.argmax(1) == positives).float().mean())
             positive_cos.append(cross[rows, positives].mean())
-            negatives = logits.clone()
-            negatives[rows, positives] = float("-inf")
-            negative_cos.append(negatives[negatives.isfinite()].mean() * temperature)
+            # every candidate but the positive
+            nan = torch.nan
+            negatives = torch.cat((cross.masked_fill(cross_mask, nan), same.masked_fill(same_group, nan)), dim=1)
+            negatives[rows, positives] = torch.nan
+            negative_cos.append(negatives.nanmean())
     diagnostics = {
         "diag_simclr_accuracy": torch.stack(accuracy).mean(),
         "diag_simclr_positive_cos": torch.stack(positive_cos).mean(),
@@ -176,7 +182,7 @@ def _nt_xent(z1, z2, temperature, groups=None):
     if groups is not None:
         # the global batch's other samples of an anchor's group, left out of its negatives
         diagnostics["diag_simclr_masked_group_samples"] = (same_group.sum(1) - 1).float().mean()
-    return (losses[0] + losses[1]) / 2, diagnostics
+    return losses[0] + losses[1], diagnostics
 
 
 @torch.no_grad()
@@ -357,6 +363,12 @@ class SSLMetaArch(nn.Module):
                 radius=cfg.proto.radius,
                 chunk_size=cfg.proto.chunk_size,
                 projectors=projectors,
+                simclr_projector=self.proto_simclr and cfg.proto.simclr_projector,
+                simclr_logit_scale_init=(
+                    1 / cfg.proto.simclr_temperature
+                    if self.proto_simclr and cfg.proto.simclr_learnable_temperature
+                    else None
+                ),
             )
             # DINOv2's own heads next to the bank, each with its own softmax centering
             if self.proto_cls_head:
@@ -747,13 +759,19 @@ class SSLMetaArch(nn.Module):
             regularize=True,
             coherence_margin=self.cfg.proto.coherence_margin,
             subprototype_max_cos=self.cfg.proto.subprototype_max_cos,
+            simclr=True,
+            simclr_center=self.cfg.proto.simclr_center,
         )
         activations = head_out["global"].float()  # (2B, P), crop-major
-        z = activations - activations.mean(-1, keepdim=True) if self.cfg.proto.simclr_center else activations
+        # simclr_projector's output, else the activations (either centered over the prototypes with simclr_center)
+        z = head_out["global_simclr"].float()
         z1, z2 = F.normalize(z, dim=-1).chunk(n_global_crops)
+        # a learnable logit scale (simclr_learnable_temperature), else 1 / the fixed temperature
+        logit_scale = head_out.get("simclr_logit_scale", 1 / self.cfg.proto.simclr_temperature)
+        loss_dict["diag_simclr_temperature"] = 1 / torch.as_tensor(logit_scale, device=device).detach().float()
         # with train.patient_pairs the two crops are two images of a patient, whose other images aren't negatives
         patients = images["patients"].to(device, non_blocking=True) if "patients" in images else None
-        simclr_loss, simclr_diagnostics = _nt_xent(z1, z2, self.cfg.proto.simclr_temperature, groups=patients)
+        simclr_loss, simclr_diagnostics = _nt_xent(z1, z2, logit_scale, groups=patients)
         loss_dict["simclr_loss"] = simclr_loss
         loss_dict.update(simclr_diagnostics)
         loss_accumulator = simclr_loss
@@ -783,7 +801,8 @@ class SSLMetaArch(nn.Module):
             )
             # how many directions the embeddings spread over, per crop of this rank's batch (so at most its size):
             # low when a few prototypes carry the whole code
-            loss_dict["diag_activation_effective_rank"] = (_effective_rank(z1) + _effective_rank(z2)) / 2
+            codes = F.normalize(activations - activations.mean(-1, keepdim=True), dim=-1).chunk(n_global_crops)
+            loss_dict["diag_activation_effective_rank"] = sum(_effective_rank(c) for c in codes) / n_global_crops
 
         self.backprop_loss(loss_accumulator)
 

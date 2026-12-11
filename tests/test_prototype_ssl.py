@@ -12,6 +12,7 @@ from torch import nn
 
 import dinov2.loss.ibot_patch_loss
 import dinov2.train.ssl_meta_arch
+import dinov2.utils.param_groups
 from dinov2.configs import dinov2_default_config
 from dinov2.data import MaskingGenerator, collate_data_and_cast
 from dinov2.loss import KoLeoLoss
@@ -804,9 +805,9 @@ def make_simclr_batch(seed=0, patients=None):
     )
 
 
-def nt_xent_reference(z1, z2, temperature, groups=None):
+def nt_xent_reference(z1, z2, logit_scale, groups=None):
     # NT-Xent over the 2B x 2B similarities of one batch: rows i and i + B are the two views of sample i; with groups,
-    # a sample's group's other samples (either view) are no candidates
+    # a sample's group's other samples (either view) are no candidates. the sum of the two views' mean losses
     z = torch.cat((z1, z2))
     n = z1.shape[0]
     group = torch.arange(n) if groups is None else groups
@@ -814,8 +815,23 @@ def nt_xent_reference(z1, z2, temperature, groups=None):
     positives = torch.cat((torch.arange(n) + n, torch.arange(n)))
     excluded = group[:, None] == group[None, :]
     excluded[torch.arange(2 * n), positives] = False
-    logits = (z @ z.T / temperature).masked_fill(excluded, float("-inf"))
-    return F.cross_entropy(logits, positives)
+    logits = (z @ z.T * logit_scale).masked_fill(excluded, float("-inf"))
+    return 2 * F.cross_entropy(logits, positives)
+
+
+def ecg_simclr_loss(x1, x2, logit_scale):
+    # ProtoSSL ECG's PrototypeContraster._simclr_loss (StevenSong/ProtoSSL protossl/models/_prototype_contraster.py)
+    x1, x2 = F.normalize(x1, p=2, dim=1), F.normalize(x2, p=2, dim=1)
+    B = x1.shape[0]
+    logits_11, logits_22 = (x1 @ x1.T) * logit_scale, (x2 @ x2.T) * logit_scale
+    mask = torch.eye(B, dtype=x1.dtype, device=x1.device)
+    logits_11 = (1 - mask) * logits_11 + mask * -100
+    logits_22 = (1 - mask) * logits_22 + mask * -100
+    logits_12, logits_21 = (x1 @ x2.T) * logit_scale, (x2 @ x1.T) * logit_scale
+    labels = torch.arange(B, dtype=torch.long, device=x1.device)
+    loss_12 = F.cross_entropy(input=torch.concat((logits_12, logits_11), dim=1), target=labels)
+    loss_21 = F.cross_entropy(input=torch.concat((logits_21, logits_22), dim=1), target=labels)
+    return loss_12 + loss_21
 
 
 def manual_simclr_loss(model, data):
@@ -827,14 +843,20 @@ def manual_simclr_loss(model, data):
     if cfg.proto.backbone_grad_scale != 1:
         bank_tokens = tokens.clone()
         bank_tokens.register_hook(lambda g: g * cfg.proto.backbone_grad_scale)
+    head = model.student.dino_head
     activations = bank(bank_tokens, (GLOBAL // PATCH,) * 2).activations.float()
     if cfg.proto.simclr_center:
         activations = activations - activations.mean(-1, keepdim=True)
+    if cfg.proto.simclr_projector:
+        activations = head.simclr_projector(activations)
+    logit_scale = 1 / cfg.proto.simclr_temperature
+    if cfg.proto.simclr_learnable_temperature:
+        logit_scale = head.simclr_log_logit_scale.exp()
     z = F.normalize(activations, dim=-1)  # rows i and i + B: the two crops of image i
     n = z.shape[0] // 2
     z1, z2 = z[:n], z[n:]
     losses = {
-        "simclr_loss": nt_xent_reference(z1, z2, cfg.proto.simclr_temperature, data.get("patients")),
+        "simclr_loss": nt_xent_reference(z1, z2, logit_scale, data.get("patients")),
         "koleo_loss": model.proto_koleo_loss_weight * bank.koleo_loss(),
         "coherence_loss": cfg.proto.coherence_loss_weight * bank.coherence_loss(cfg.proto.coherence_margin),
     }
@@ -858,6 +880,16 @@ def manual_simclr_loss(model, data):
         {"simclr_temperature": 0.5, "token_koleo_loss_weight": 0.5, "token_koleo_tokens_per_image": 3},
         {"subprototype_max_cos": -0.05, "separation_loss_weight": 0.5, "coherence_margin": 0.3},
         {"backbone_grad_scale": 0.3, "koleo_loss_weight": 0.25},
+        {"simclr_projector": True},
+        {"simclr_projector": True, "simclr_center": False},
+        {"simclr_learnable_temperature": True, "simclr_temperature": 0.07},
+        # vitb14_cxr_pclr.yaml's
+        {
+            "simclr_projector": True,
+            "simclr_learnable_temperature": True,
+            "simclr_temperature": 0.07,
+            "simclr_center": False,
+        },
     ],
 )
 def test_simclr_matches_manual(proto, first_tokens):
@@ -886,8 +918,10 @@ def test_nt_xent_matches_reference(groups):
     torch.manual_seed(1)
     z1, z2 = F.normalize(torch.randn(6, 5), dim=-1), F.normalize(torch.randn(6, 5), dim=-1)
     groups = None if groups is None else torch.tensor(groups)
-    loss, _ = dinov2.train.ssl_meta_arch._nt_xent(z1, z2, 0.2, groups)
-    torch.testing.assert_close(loss, nt_xent_reference(z1, z2, 0.2, groups))
+    loss, _ = dinov2.train.ssl_meta_arch._nt_xent(z1, z2, 5.0, groups)
+    torch.testing.assert_close(loss, nt_xent_reference(z1, z2, 5.0, groups))
+    if groups is None:  # the same as ProtoSSL ECG's
+        torch.testing.assert_close(loss, ecg_simclr_loss(z1, z2, 5.0))
 
 
 def check_simclr_matches_manual(cfg, data):
@@ -941,7 +975,7 @@ def test_simclr_diagnostics_values():
     # two images, crops (a, b) and (a', b'): accuracy, positive and negative cosines as written out
     z1 = F.normalize(torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), dim=-1)
     z2 = F.normalize(torch.tensor([[1.0, 0.1, 0.0], [1.0, 0.2, 0.0]]), dim=-1)
-    _, diag = dinov2.train.ssl_meta_arch._nt_xent(z1, z2, 0.1)
+    _, diag = dinov2.train.ssl_meta_arch._nt_xent(z1, z2, 10.0)
     cross = z1 @ z2.T
     torch.testing.assert_close(diag["diag_simclr_positive_cos"], cross.diag().mean())
     # each anchor's negatives: the other image's two crops
@@ -988,7 +1022,7 @@ def _nt_xent_worker(rank, world_size, init_file, z1, z2, groups, out_dir):
     local1 = z1[rank * n : (rank + 1) * n].clone().requires_grad_()
     local2 = z2[rank * n : (rank + 1) * n].clone().requires_grad_()
     local_groups = None if groups is None else groups[rank * n : (rank + 1) * n]
-    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(local1, local2, 0.2, local_groups)
+    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(local1, local2, 5.0, local_groups)
     loss.backward()
     torch.save({"loss": loss.detach(), "g1": local1.grad, "g2": local2.grad, **diag}, f"{out_dir}/{rank}.pt")
     torch.distributed.destroy_process_group()
@@ -1008,7 +1042,7 @@ def test_nt_xent_negatives_from_every_rank(tmp_path, groups):
     )
     ranks = [torch.load(tmp_path / f"{r}.pt") for r in range(world_size)]
     full1, full2 = z1.clone().requires_grad_(), z2.clone().requires_grad_()
-    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(full1, full2, 0.2, groups)
+    loss, diag = dinov2.train.ssl_meta_arch._nt_xent(full1, full2, 5.0, groups)
     loss.backward()
     torch.testing.assert_close(torch.stack([r["loss"] for r in ranks]).mean(), loss.detach())
     torch.testing.assert_close(torch.cat([r["g1"] for r in ranks]), world_size * full1.grad)
@@ -1016,3 +1050,26 @@ def test_nt_xent_negatives_from_every_rank(tmp_path, groups):
     torch.testing.assert_close(
         torch.stack([r["diag_simclr_accuracy"] for r in ranks]).mean(), diag["diag_simclr_accuracy"]
     )
+
+
+def test_simclr_head_parts():
+    # ProtoSSL ECG's projector shape, the logit scale from 1 / 0.07, no weight decay on it, and the export drops both
+    cfg = make_simclr_cfg(
+        {"simclr_projector": True, "simclr_learnable_temperature": True, "simclr_temperature": 0.07}
+    )
+    model = make_model(cfg)
+    head = model.student.dino_head
+    linears = [m for m in head.simclr_projector if isinstance(m, nn.Linear)]
+    assert [(m.in_features, m.out_features) for m in linears] == [(8, 8), (8, 4)]
+    torch.testing.assert_close(head.simclr_log_logit_scale.exp(), torch.tensor(1 / 0.07))
+    loss_dict = model.forward_backward(make_simclr_batch(), teacher_temp=TEACHER_TEMP)
+    torch.testing.assert_close(loss_dict["diag_simclr_temperature"], torch.tensor(0.07))
+    assert head.simclr_log_logit_scale.grad is not None
+    groups = {g["name"]: g for g in dinov2.utils.param_groups.get_params_groups_with_decay(head)}
+    assert groups["simclr_log_logit_scale"]["wd_multiplier"] == 0
+    assert groups["simclr_projector.0.weight"]["wd_multiplier"] == 1
+    from dinov2.train.export_protossl import training_only_prefixes
+
+    keys = [f"dino_head.{k}" for k in head.state_dict()]
+    prefixes = training_only_prefixes(cfg)
+    assert [k for k in keys if not k.startswith(prefixes)] == ["dino_head.last_layer.prototypes"]

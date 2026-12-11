@@ -26,13 +26,16 @@ def training_only_prefixes(cfg) -> tuple[str, ...]:
         "dino_head.projectors.": cfg.proto.projector,
         "cls_head.": cfg.proto.cls_head,
         "ibot_head.": cfg.proto.patch_ibot_head,
+        "dino_head.simclr_projector.": cfg.proto.objective == "simclr" and cfg.proto.simclr_projector,
+        "dino_head.simclr_log_logit_scale": cfg.proto.objective == "simclr" and cfg.proto.simclr_learnable_temperature,
     }
     return tuple(prefix for prefix, on in enabled.items() if on)
 
 
 def _normalization(cfg):
     # the mean / std the training augmentation normalized with
-    if cfg.train.cxr_augmentation:
+    # train.patient_pairs' views (CXRPairViews) normalize as cxr_augmentation
+    if cfg.train.cxr_augmentation or cfg.train.patient_pairs:
         return RAD_DINO_MEAN, RAD_DINO_STD
     if cfg.train.cell_augmentation:
         raise NotImplementedError("export of cell_augmentation runs")
