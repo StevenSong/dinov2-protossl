@@ -1073,3 +1073,23 @@ def test_simclr_head_parts():
     keys = [f"dino_head.{k}" for k in head.state_dict()]
     prefixes = training_only_prefixes(cfg)
     assert [k for k in keys if not k.startswith(prefixes)] == ["dino_head.last_layer.prototypes"]
+
+
+def test_simclr_logit_scale_cap():
+    # past the cap the logit scale is the cap and gets no gradient
+    learnable = {"simclr_learnable_temperature": True, "simclr_temperature": 0.07}
+    cfg = make_simclr_cfg({**learnable, "simclr_max_logit_scale": 20})
+    model = make_model(cfg)
+    head = model.student.dino_head
+    with torch.no_grad():
+        head.simclr_log_logit_scale.fill_(math.log(50.0))
+    loss_dict = model.forward_backward(make_simclr_batch(), teacher_temp=TEACHER_TEMP)
+    torch.testing.assert_close(loss_dict["diag_simclr_temperature"], torch.tensor(1 / 20))
+    assert head.simclr_log_logit_scale.grad == 0
+    # below it, unchanged
+    cfg = make_simclr_cfg(learnable)
+    assert cfg.proto.simclr_max_logit_scale == 100
+    loss_dict = make_model(cfg).forward_backward(make_simclr_batch(), teacher_temp=TEACHER_TEMP)
+    torch.testing.assert_close(loss_dict["diag_simclr_temperature"], torch.tensor(0.07))
+    with pytest.raises(ValueError, match="simclr_max_logit_scale"):
+        SSLMetaArch(make_simclr_cfg({"simclr_learnable_temperature": True, "simclr_max_logit_scale": 5}))

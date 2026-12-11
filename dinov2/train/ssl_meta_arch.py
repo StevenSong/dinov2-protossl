@@ -260,6 +260,10 @@ class SSLMetaArch(nn.Module):
             if any(unused.values()):
                 keys = ", ".join(k for k, v in unused.items() if v)
                 raise ValueError(f"proto.objective=simclr doesn't use {keys}: set them to 0 / false")
+            max_scale = cfg.proto.simclr_max_logit_scale
+            learnable = cfg.proto.simclr_learnable_temperature
+            if learnable and max_scale is not None and max_scale < 1 / cfg.proto.simclr_temperature:
+                raise ValueError("proto.simclr_max_logit_scale is below the initial logit scale 1 / simclr_temperature")
             if cfg.proto.simclr_temperature <= 0:
                 raise ValueError(f"proto.simclr_temperature must be > 0, got {cfg.proto.simclr_temperature}")
         if self.do_proto:
@@ -369,6 +373,7 @@ class SSLMetaArch(nn.Module):
                     if self.proto_simclr and cfg.proto.simclr_learnable_temperature
                     else None
                 ),
+                simclr_max_logit_scale=cfg.proto.simclr_max_logit_scale,
             )
             # DINOv2's own heads next to the bank, each with its own softmax centering
             if self.proto_cls_head:

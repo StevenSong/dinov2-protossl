@@ -82,6 +82,9 @@ proto:
   # scale 1 / temperature as CLIP's, without weight decay; ProtoSSL ECG's: learnable from 0.07)
   simclr_temperature: 0.1
   simclr_learnable_temperature: false
+  # with simclr_learnable_temperature: the logit scale's cap (CLIP's 100, a temperature of 0.01); null = none (ProtoSSL
+  # ECG's)
+  simclr_max_logit_scale: 100
   # with simclr: ProtoSSL ECG's projector, an MLP on the activations (P -> P -> P / 2, ReLU) whose output NT-Xent
   # compares; training only, not exported
   simclr_projector: false

@@ -11,7 +11,8 @@ proto:
   enabled: true
   objective: simclr
   # ProtoSSL ECG's PrototypeContraster: a projector on the raw activations (P -> P -> P / 2), its NT-Xent at a
-  # learnable temperature from 0.07, the two views' losses summed
+  # learnable temperature from 0.07, the two views' losses summed. unlike ECG's, the logit scale is capped at 100
+  # (simclr_max_logit_scale's default, CLIP's)
   simclr_projector: true
   simclr_temperature: 0.07
   simclr_learnable_temperature: true

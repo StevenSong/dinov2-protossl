@@ -17,7 +17,8 @@ class PrototypeHead(nn.Module):
     exported): {"image": DINOHead kwargs, "patch": DINOHead kwargs} without in_dim (either may be left out), heads on
     the image-level and the anchored activations. the SimCLR objective's (training only, not exported, as ProtoSSL
     ECG's PrototypeContraster): simclr_projector, an MLP P -> P -> P / 2 on the image-level activations, and
-    simclr_logit_scale_init, the initial value of a learnable logit scale (kept as its log)
+    simclr_logit_scale_init, the initial value of a learnable logit scale (kept as its log), clamped at
+    simclr_max_logit_scale (CLIP's 100) if given
     """
 
     def __init__(
@@ -31,6 +32,7 @@ class PrototypeHead(nn.Module):
         projectors: dict[str, dict] | None = None,
         simclr_projector: bool = False,
         simclr_logit_scale_init: float | None = None,
+        simclr_max_logit_scale: float | None = None,
     ):
         super().__init__()
         self.last_layer = PrototypeBank(
@@ -62,6 +64,7 @@ class PrototypeHead(nn.Module):
         self.simclr_log_logit_scale = None
         if simclr_logit_scale_init is not None:
             self.simclr_log_logit_scale = nn.Parameter(torch.tensor(float(simclr_logit_scale_init)).log())
+        self.simclr_max_logit_scale = simclr_max_logit_scale
 
     def forward(
         self,
@@ -112,7 +115,8 @@ class PrototypeHead(nn.Module):
                 projector = self.simclr_projector
                 out[f"{name}_simclr"] = activations if projector is None else projector(activations)
             if self.simclr_log_logit_scale is not None:
-                out["simclr_logit_scale"] = self.simclr_log_logit_scale.exp()
+                # clamped in the forward: past the cap it gets no gradient and stays
+                out["simclr_logit_scale"] = self.simclr_log_logit_scale.exp().clamp(max=self.simclr_max_logit_scale)
         if regularize:
             out["koleo"] = bank.koleo_loss()
             out["coherence"] = bank.coherence_loss(coherence_margin)
