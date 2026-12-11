@@ -882,6 +882,7 @@ def manual_simclr_loss(model, data):
         {"backbone_grad_scale": 0.3, "koleo_loss_weight": 0.25},
         {"simclr_projector": True},
         {"simclr_projector": True, "simclr_center": False},
+        {"simclr_projector": True, "simclr_standardize": True, "simclr_center": False},
         {"simclr_learnable_temperature": True, "simclr_temperature": 0.07},
         # vitb14_cxr_pclr.yaml's
         {
@@ -1006,6 +1007,7 @@ def test_collate_without_local_crops():
         {"proto": {"image_standardize": True}},
         {"proto": {"cluster_loss_weight": 0.8}},
         {"proto": {"simclr_temperature": 0}},
+        {"proto": {"simclr_standardize": True}},  # standardizes the projector's input
         {"proto": {"backbone_grad_scale": 0}},  # nothing else would train the backbone
     ],
 )
@@ -1094,3 +1096,15 @@ def test_simclr_logit_scale_cap():
     torch.testing.assert_close(loss_dict["diag_simclr_temperature"], torch.tensor(0.07))
     with pytest.raises(ValueError, match="simclr_max_logit_scale"):
         SSLMetaArch(make_simclr_cfg({"simclr_learnable_temperature": True, "simclr_max_logit_scale": 5}))
+
+
+def test_simclr_standardize():
+    # a parameter-free LayerNorm before ProtoSSL ECG's projector: each image's projector input has mean 0, variance 1
+    cfg = make_simclr_cfg({"simclr_projector": True, "simclr_standardize": True, "simclr_center": False})
+    projector = make_model(cfg).student.dino_head.simclr_projector
+    assert isinstance(projector[0], nn.LayerNorm) and not list(projector[0].parameters())
+    x = 0.9 + 0.1 * torch.randn(3, 8)  # activations sharing most of their value
+    y = projector[0](x)
+    torch.testing.assert_close(y.mean(-1), torch.zeros(3), atol=1e-5, rtol=0)
+    # LayerNorm's eps (1e-5) is small next to the activations' variance here
+    torch.testing.assert_close(y.var(-1, unbiased=False), torch.ones(3), atol=1e-2, rtol=0)

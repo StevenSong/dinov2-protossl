@@ -88,6 +88,10 @@ proto:
   # with simclr: ProtoSSL ECG's projector, an MLP on the activations (P -> P -> P / 2, ReLU) whose output NT-Xent
   # compares; training only, not exported
   simclr_projector: false
+  # with simclr_projector: each image's activations are standardized over the prototypes first (LayerNorm without
+  # parameters, as proto.projector's): they share most of their value, so a fresh projector maps every image alike.
+  # ProtoSSL ECG's projector read them raw
+  simclr_standardize: false
   # with simclr: each image's activations are centered over the prototypes before the projector / the cosine (without
   # a projector, their cosine is then their correlation): every image shares most of its activation value, which
   # leaves raw cosines all near one

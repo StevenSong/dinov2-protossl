@@ -16,7 +16,8 @@ class PrototypeHead(nn.Module):
     optim.freeze_last_layer_epochs freezes it like the last layer of the DINO head. projectors (training only, not
     exported): {"image": DINOHead kwargs, "patch": DINOHead kwargs} without in_dim (either may be left out), heads on
     the image-level and the anchored activations. the SimCLR objective's (training only, not exported, as ProtoSSL
-    ECG's PrototypeContraster): simclr_projector, an MLP P -> P -> P / 2 on the image-level activations, and
+    ECG's PrototypeContraster): simclr_projector, an MLP P -> P -> P / 2 on the image-level activations (with
+    simclr_standardize, each image's activations first standardized over the prototypes, as projectors'), and
     simclr_logit_scale_init, the initial value of a learnable logit scale (kept as its log), clamped at
     simclr_max_logit_scale (CLIP's 100) if given
     """
@@ -31,6 +32,7 @@ class PrototypeHead(nn.Module):
         chunk_size: int | None = None,
         projectors: dict[str, dict] | None = None,
         simclr_projector: bool = False,
+        simclr_standardize: bool = False,
         simclr_logit_scale_init: float | None = None,
         simclr_max_logit_scale: float | None = None,
     ):
@@ -56,7 +58,9 @@ class PrototypeHead(nn.Module):
             )
         self.simclr_projector = None
         if simclr_projector:
+            standardize = [nn.LayerNorm(n_prototypes, elementwise_affine=False)] if simclr_standardize else []
             self.simclr_projector = nn.Sequential(
+                *standardize,
                 nn.Linear(n_prototypes, n_prototypes),
                 nn.ReLU(inplace=True),
                 nn.Linear(n_prototypes, n_prototypes // 2),

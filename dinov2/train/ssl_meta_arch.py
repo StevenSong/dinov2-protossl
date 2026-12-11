@@ -264,6 +264,8 @@ class SSLMetaArch(nn.Module):
             learnable = cfg.proto.simclr_learnable_temperature
             if learnable and max_scale is not None and max_scale < 1 / cfg.proto.simclr_temperature:
                 raise ValueError("proto.simclr_max_logit_scale is below the initial logit scale 1 / simclr_temperature")
+            if cfg.proto.simclr_standardize and not cfg.proto.simclr_projector:
+                raise ValueError("proto.simclr_standardize standardizes simclr_projector's input: set simclr_projector")
             if cfg.proto.simclr_temperature <= 0:
                 raise ValueError(f"proto.simclr_temperature must be > 0, got {cfg.proto.simclr_temperature}")
         if self.do_proto:
@@ -368,6 +370,7 @@ class SSLMetaArch(nn.Module):
                 chunk_size=cfg.proto.chunk_size,
                 projectors=projectors,
                 simclr_projector=self.proto_simclr and cfg.proto.simclr_projector,
+                simclr_standardize=cfg.proto.simclr_standardize,
                 simclr_logit_scale_init=(
                     1 / cfg.proto.simclr_temperature
                     if self.proto_simclr and cfg.proto.simclr_learnable_temperature
