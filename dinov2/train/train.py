@@ -164,7 +164,9 @@ def apply_optim_scheduler(optimizer, lr, wd, last_layer_lr, backbone_lr=None):
 
 
 def do_test(cfg, model, iteration):
-    new_state_dict = model.teacher.state_dict()
+    # a SimCLR run trains only the student; its teacher is an unused EMA, so the student is what gets exported
+    # (saved under "teacher", the key the export and check_export read)
+    new_state_dict = (model.student if model.proto_simclr else model.teacher).state_dict()
 
     if distributed.is_main_process():
         iterstring = str(iteration)

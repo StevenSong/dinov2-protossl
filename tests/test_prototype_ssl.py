@@ -1098,6 +1098,24 @@ def test_simclr_logit_scale_cap():
         SSLMetaArch(make_simclr_cfg({"simclr_learnable_temperature": True, "simclr_max_logit_scale": 5}))
 
 
+@pytest.mark.parametrize("simclr", [False, True])
+def test_eval_checkpoint_network(tmp_path, simclr):
+    # a SimCLR run's eval checkpoint (what gets exported) holds the student, not the unused EMA teacher
+    from dinov2.train.train import do_test
+
+    class Model:
+        student = nn.ModuleDict({"backbone": nn.Linear(2, 2)})
+        teacher = nn.ModuleDict({"backbone": nn.Linear(2, 2)})
+        proto_simclr = simclr
+
+    cfg = OmegaConf.create({"train": {"output_dir": str(tmp_path)}})
+    do_test(cfg, Model(), "training_0")
+    saved = torch.load(tmp_path / "eval" / "training_0" / "teacher_checkpoint.pth", weights_only=True)["teacher"]
+    expected = (Model.student if simclr else Model.teacher).state_dict()
+    assert saved.keys() == expected.keys()
+    assert all(torch.equal(saved[k], expected[k]) for k in expected)
+
+
 def test_simclr_standardize():
     # a parameter-free LayerNorm before ProtoSSL ECG's projector: each image's projector input has mean 0, variance 1
     cfg = make_simclr_cfg({"simclr_projector": True, "simclr_standardize": True, "simclr_center": False})
