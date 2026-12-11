@@ -1,4 +1,4 @@
-# ProtoSSL dev runs, rounds 1-10 (2026-12-01 .. 12-09)
+# ProtoSSL dev runs, rounds 1-11 (2026-12-01 .. 12-11)
 
 Short single-GPU arms run from the dev container on GPU leases, plus the probes and checks around the two full runs
 (31321, 31391). They lived in the gitignored `temp/dev-runs/` and were deleted on 2026-12-09. The raw records were kept
@@ -6,7 +6,8 @@ in `dev-runs-archive-2026-12-09.tar.zst`: every launch / chain script, `config.y
 probe JSON / text report, the ad-hoc dev tools, the uncommitted round 7 patches, and the converted RAD-DINO weights
 (`round7/external/rad-dino.pth`, sha256 7f4058e7...c984). Archive sha256:
 a560859a6c4c6090a16e29229f45dbcf8e6caee0134668b1b14fca3566eae153.
-Checkpoints, feature caches and image caches were not kept (see "Not kept" at the end).
+Checkpoints, feature caches and image caches were not kept (see "Not kept" at the end). Rounds 10-11 and the 31982
+probes ran after that cleanup; their records are still only in `temp/dev-runs/{round10,round11,usage-12-10}` (not archived).
 
 Numbers are macro AUROC on the test split unless stated. Runs are named by their directory: `round<N>/<arm>`.
 
@@ -39,17 +40,22 @@ Numbers are macro AUROC on the test split unless stated. Runs are named by their
 | 31299 | 2x4, dab18f9 | NaN at ~2.7k; the backbone collapsed to one token vector (fixed by logit_scale 3.7, token KoLeo 0.1, drop path 0) |
 | 31321 | 2x4, batch 640, f0a95f3, softmax centering | stopped at ~37.6k. Only 89/2,048 winners, source MI 0.85/1.10 nats (shortcut), subprototypes merged (within-cos 0.98). CheXpert+ CLS 0.803 / cls+mean 0.808 |
 | 31391 | 1x4, batch 320, 50 ep = 78.4k it, 33005cc, per-source SK, temp 0.01, subprototype cap 0.9 | finished 12-04. 1,761 winners, MI excess 0.04, own-match 0.29. CheXpert+ cls 0.755 < init 0.769, cls+mean 0.798. BRAX cls+mean 0.780, bank ~0.766. VinDr overlap bank 0.824, cls+mean 0.853 |
+| 31982 | 8x40 (nvl03 + nvl04), batch 320, 76,750 it, d8f4c42 = E (CLS head + patch iBOT head) | finished 12-11 00:22 UTC, export `v2-31982` (= `latest`). VinDr bank 0.848 overlap / 0.892 non-overlap (best yet), BRAX bank 0.767. See "Full run 31982" |
 
 Reference points:
 
-| model | VinDr overlap bank / cls+mean | VinDr non-overlap cls+mean |
+| model | VinDr overlap bank / cls+mean | VinDr non-overlap bank / cls+mean |
 |---|---|---|
-| ImageNet DINOv2 init | - / 0.834 | - |
-| 31391 | 0.824 / 0.853 | 0.878 (bank 0.857) |
-| RAD-DINO | - / 0.927 | 0.927 |
-| SupProto MCR | 0.943 / 0.939 | 0.915 |
+| ImageNet DINOv2 init | - / 0.834 | - / 0.852 |
+| 31391 | 0.824 / 0.853 | 0.857 / 0.878 |
+| 31982 | 0.848 / 0.821 | 0.892 / 0.888 |
+| RAD-DINO | - / 0.927 | - / 0.927 |
+| SupProto MCR | 0.943 / 0.939 | 0.917 / 0.915 |
 
-- **BRAX cls+mean:** init 0.744, RAD-DINO 0.806, SupProto 0.849.
+- **BRAX cls+mean:** init 0.744, RAD-DINO 0.806 (RAD-DINO trained on BRAX, so this is optimistic), SupProto 0.849.
+- **BRAX bank:** 31391 0.766, 31982 0.767, SupProto 0.863.
+- Sources: VinDr from `round8/vindr_step0.json` (archive) and `round11/vindr_31982.json`. BRAX references from round 7
+  (fixed C).
 - **31391 data budget:** BRAX test cls+mean was 0.771 at 10M images seen and 0.780 at 25M. subtle5 stayed flat at ~0.752
   from 0.64M to 25M (init 0.762), so training longer is a poor lever.
 
@@ -251,6 +257,77 @@ overlap cls+mean 0.825, BRAX bank 0.756, BRAX cls+mean 0.768.
 - **Decision:** the full ProtoSSL MCR run uses E (d8f4c42): job 31982, 8 GPUs x 40 on nvl03 + nvl04, global batch 320.
   The smoke ran at 1.17 s/it at 40 per GPU; the full run logged 1.19 s/it at step 10.
 
+## Full run 31982: ProtoSSL MCR with E (`round11/`, export `v2-31982`)
+
+Config d8f4c42 (= round 7b E: CLS head + patch iBOT head, no projector), 8 GPUs x 40 on nvl03 + nvl04, 76,750
+iterations, 20.7 h at 0.97 s/it. Started 12-10 03:40 UTC, finished cleanly 12-11 00:22 UTC. Probed by
+`round11/chain.sh` (GPU) and `round11/paired_final.sh` (CPU). The 46049 mid-run export was probed on CPU on 12-10.
+
+Comparison on the target metric (bank), test macro, fixed C=5e-4:
+
+| model | VinDr overlap | VinDr non-overlap | BRAX |
+|---|---|---|---|
+| ProtoSSL MCR bank (31982 final) | 0.848 | 0.892 | 0.767 |
+| ProtoSSL MCR bank (31391, previous) | 0.824 | 0.857 | 0.766 |
+| SupProto MCR bank | 0.943 | 0.917 | 0.863 |
+| RAD-DINO cls+mean | 0.927 | 0.927 | 0.806 |
+
+31982's cls+mean: 0.821 / 0.888 / 0.750.
+
+Paired patient bootstrap (`round11/paired.py`, 2,000 resamples, same test images; `paired_31982_final.json`), diff
+[95% CI]:
+
+| pair | VinDr overlap | VinDr non-overlap | BRAX |
+|---|---|---|---|
+| bank: 31982 - 31391 | +0.024 [+0.015, +0.033] | +0.035 [+0.019, +0.054] | +0.000 [-0.010, +0.012] |
+| bank: 31982 final - 31982@46049 | +0.008 [+0.003, +0.012] | +0.002 [-0.004, +0.006] | +0.002 [-0.002, +0.005] |
+| 31982: bank - own cls+mean | +0.027 [+0.017, +0.037] | +0.004 [-0.002, +0.011] | +0.017 [-0.001, +0.042] |
+| cls+mean: 31982 - 31391 | -0.032 [-0.043, -0.021] | +0.010 [-0.004, +0.027] | -0.030 [-0.064, -0.010] |
+| cls+mean: 31982 - init | -0.013 [-0.030, +0.005] | +0.036 [+0.014, +0.059] | +0.006 [-0.024, +0.033] |
+
+Prototype usage (`prototype_usage`, `round11/usage_31982.json`; SupProto 31564 from `usage-12-10/` for scale):
+
+| | winners (effective) | source MI / shuffled (nats) | within-cos | matched similarity | own-match (chance 0.25) |
+|---|---|---|---|---|---|
+| 31982 | 1,751 (1,492) | 0.507 / 0.473 | 0.85 | 0.33 | 0.37 |
+| SupProto 31564 | 14 (4.8) | 0.104 / 0.003 | 0.71 | 0.64 | 0.25 |
+
+- **Best ProtoSSL bank so far.** It beats 31391 on both VinDr label groups and ties it on BRAX. It was still
+  improving on VinDr overlap over the last 30k iterations. It is the first ProtoSSL run whose bank beats its own cls+mean
+  on VinDr overlap (already true at 46049).
+- **The gap to SupProto remains:** -0.095 VinDr overlap, -0.025 non-overlap (close to the unpaired noise:
+  each model's CI is about +/-0.016), -0.096 BRAX.
+  SupProto trains on the overlap labels, so non-overlap is where the self-supervised bank should come closest.
+- The backbone (cls+mean) fell vs 31391 on overlap-type labels (VinDr overlap, BRAX). This is a diagnostic, not a target:
+  the bank is the objective.
+- RAD-DINO comparisons are unpaired (its features are not in the round 11 cache).
+
+## Round 11: ProtoViT's cluster term (`round11/`, code 11b960a)
+
+Question: SupProto trains with ProtoViT's cluster term (clst, weight 0.8), which pulls each class's prototypes onto real
+tokens: its matched similarity is 0.64, 31982's 0.33. Does a self-supervised analogue close the bank gap?
+`proto.cluster_loss_weight` (0 = off): the label is the argmax of the student global crop's image-level target, and the
+loss is -w x the mean best-subprototype similarity for that prototype. `diag_cluster_similarity` is logged in every arm.
+
+Arms: 8k, 1 x 80, the round 6-10 schedule, on E1: E1c (same-code control, the one round 10 lacked), C02 / C08 / C32
+(weight 0.2 / 0.8 / 3.2). Lease 32007 (nvl03, 4 GPUs). All four ran to 7999 without NaNs.
+
+| arm | VinDr overlap bank 2k / 4k / 6k / 8k | non-overlap bank @8k | BRAX bank @8k | overlap cls+mean @8k | cluster sim @8k | winners | own-match |
+|---|---|---|---|---|---|---|---|
+| E1c | 0.811 / 0.808 / 0.798 / 0.801 | 0.838 | 0.760 | 0.825 | 0.30 | 1,671 | 0.44 |
+| C02 | 0.810 / 0.809 / 0.803 / 0.792 | 0.831 | 0.753 | 0.837 | 0.53 | 1,690 | 0.36 |
+| C08 | 0.789 / 0.771 / 0.771 / 0.778 | 0.797 | 0.755 | 0.820 | 0.77 | 1,664 | 0.48 |
+| C32 | 0.799 / 0.762 / 0.756 / 0.757 | 0.782 | 0.751 | 0.820 | 0.93 | 1,617 | 0.35 |
+
+- **The term works mechanically.** Matched similarity rises with the weight (C08 reaches SupProto's level).
+- **It hurts the bank, more the heavier it is weighted,** on both VinDr label groups. For C32 the gap to E1c widens
+  over training (-0.012 @2k, -0.044 @8k). C02 equals E1c until 4k and falls behind after.
+- The backbone (cls+mean) is unchanged across arms.
+- **E1c reproduces round 8's E1** (overlap bank 0.801 vs 0.797 @7999), so round 10's ~0.03 early deficit was not caused by
+  the new code at its default settings.
+- **Decision:** the cluster term is rejected. Pulling prototypes closer to real tokens does not close the gap to
+  SupProto, at least within 8k iterations.
+
 ## Gotchas found along the way
 
 - `train.py` resume fails under torch >= 2.6 `weights_only` (numpy scalars in our checkpoints). The workaround is
@@ -259,6 +336,10 @@ overlap cls+mean 0.825, BRAX bank 0.756, BRAX cls+mean 0.768.
 - torchrun puts the trainers in their own session. To stop an arm, kill the `with-gpu.sh` session and the trainer's
   session.
 - Anything that must outlive a Claude session needs `setsid nohup`.
+- Several arms sharing a node: pin `train.num_workers`. `smoke_train.sh` sizes workers from `nproc`, so 4 arms on a
+  64-CPU quarter (62 workers each) overflow the 64 GB `/dev/shm` (DataLoader Bus error, round 11's first launch).
+- The probe scripts in `round10/`, `round11/` need `PROTOSSL_RAD_CACHE_DIR` pointing at the dev image cache
+  (`temp/dev-runs/round10/cache-rad`), otherwise they look in `~/.cache/protossl-rad` and fail.
 - Exports of runs without a bank (`proto.enabled=false`: Y, Y2, RAD-DINO step B) fail at the end of `smoke_train.sh` by
   design.
 
