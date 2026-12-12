@@ -238,7 +238,10 @@ def do_train(cfg, model, resume=False):
     )
 
     if cfg.train.patient_pairs:
-        data_transform = CXRPairViews(global_crops_size=cfg.crops.global_crops_size)
+        data_transform = CXRPairViews(
+            global_crops_size=cfg.crops.global_crops_size,
+            global_crops_scale=cfg.crops.global_crops_scale if cfg.train.cxr_augmentation else None,
+        )
     elif cfg.train.cell_augmentation:
         data_transform = CellAugmentationDINO(
             cfg.crops.global_crops_scale,

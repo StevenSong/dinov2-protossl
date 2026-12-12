@@ -190,3 +190,21 @@ def test_pair_views():
     image = Image.fromarray(np.random.default_rng(0).integers(0, 255, (40, 30, 3), dtype=np.uint8))
     a, b = views((image, image))["global_crops"]
     assert (a == b).all()
+
+
+def test_pair_views_augmented():
+    from dinov2.data import CXRPairViews
+
+    # train.cxr_augmentation: each image augmented independently, as a CXR global crop
+    views = CXRPairViews(global_crops_size=28, global_crops_scale=(0.5, 1.0))
+    out = views((Image.new("RGB", (40, 30), 50), Image.new("RGB", (30, 60), 200)))
+    assert [v.shape for v in out["global_crops"]] == [(3, 28, 28)] * 2 and out["local_crops"] == []
+    image = Image.fromarray(np.random.default_rng(0).integers(0, 255, (40, 30, 3), dtype=np.uint8))
+    torch.manual_seed(0)
+    a, b = views((image, image))["global_crops"]
+    assert not (a == b).all()
+    # the RAD-DINO normalization, as without augmentation (the export's)
+    from dinov2.data.cxr.augmentations import RAD_DINO_MEAN, RAD_DINO_STD
+
+    flat = views((Image.new("RGB", (40, 30), 0), Image.new("RGB", (40, 30), 0)))["global_crops"][0]
+    assert torch.allclose(flat, torch.full_like(flat, -RAD_DINO_MEAN[0] / RAD_DINO_STD[0]), atol=1e-5)

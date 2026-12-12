@@ -133,16 +133,31 @@ class CXRAugmentationDINO(object):
 
 class CXRPairViews(object):
     """
-    ProtoSSL ECG's PCLR views: no augmentation, each image of a (CXRPretrain pairs=patient) pair through the export's
-    preprocessing (protossl_rad.supproto.eval_transform: short edge to global_crops_size, center crop, RAD-DINO
-    normalization), the two images as the two global crops and no local crops
+    the views of a (CXRPretrain pairs=patient) pair, its two images as the two global crops and no local crops. by
+    default ProtoSSL ECG's PCLR views, without augmentation: each image through the export's preprocessing
+    (protossl_rad.supproto.eval_transform: short edge to global_crops_size, center crop, RAD-DINO normalization). with
+    global_crops_scale (train.cxr_augmentation), each image augmented independently as CXRAugmentationDINO's global
+    crops (the first image as its global crop 1, the second as its global crop 2)
     """
 
-    def __init__(self, global_crops_size=518):
-        from protossl_rad.supproto import eval_transform
+    def __init__(self, global_crops_size=518, global_crops_scale=None):
+        if global_crops_scale is None:
+            from protossl_rad.supproto import eval_transform
 
-        logger.info(f"Using CXR patient pair views (no augmentation), size {global_crops_size}")
-        self.transform = eval_transform(global_crops_size)
+            logger.info(f"Using CXR patient pair views (no augmentation), size {global_crops_size}")
+            transform = eval_transform(global_crops_size)
+            self.transforms = (transform, transform)
+        else:
+            logger.info("Using CXR patient pair views, each image augmented as a CXR global crop:")
+            augmentation = CXRAugmentationDINO(
+                global_crops_scale, global_crops_scale, 0, global_crops_size=global_crops_size
+            )
+            geometric = augmentation.geometric_augmentation_global
+            self.transforms = (
+                transforms.Compose([geometric, augmentation.global_transfo1]),
+                transforms.Compose([geometric, augmentation.global_transfo2]),
+            )
 
     def __call__(self, images):
-        return {"global_crops": [self.transform(image) for image in images], "local_crops": [], "offsets": ()}
+        crops = [transform(image) for transform, image in zip(self.transforms, images, strict=True)]
+        return {"global_crops": crops, "local_crops": [], "offsets": ()}
