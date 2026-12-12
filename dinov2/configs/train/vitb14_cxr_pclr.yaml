@@ -1,19 +1,22 @@
-# ProtoSSL on chest X-rays with ProtoSSL ECG's objective as it was run there (PCLR): SimCLR's NT-Xent on the prototype
-# bank's image-level activation vectors, a sample = a patient and two of their images drawn at random
-# (train.patient_pairs), without augmentation (each image through the export's preprocessing: short edge 518, center
-# crop), negatives = the other patients' images in the global batch. as ProtoSSL HEEDB, patients with one image are
-# left out: mcr-v2's 80,966 training patients with >= 2 images (391,927 images; SupProto MCR trains on all 491,056).
-# otherwise vitb14_cxr_simclr.yaml.
+# ProtoSSL on chest X-rays with ProtoSSL ECG's objective (PCLR): SimCLR's NT-Xent on the prototype bank's image-level
+# activation vectors, a sample = a patient and two of their images drawn at random (train.patient_pairs), negatives =
+# the other patients' images in the global batch. as ProtoSSL HEEDB, patients with one image are left out: mcr-v2's
+# 80,966 training patients with >= 2 images (391,927 images; SupProto MCR trains on all 491,056). unlike ProtoSSL ECG,
+# each image is augmented as vitb14_cxr.yaml's global crops (train.cxr_augmentation): without augmentation each image
+# would come round ~125 times as the same input over this schedule (train.cxr_augmentation=false = ECG's views: the
+# export's preprocessing, short edge 518, center crop). otherwise vitb14_cxr_simclr.yaml.
 # required on the command line, as vitb14_cxr.yaml:
 #   train.dataset_path=CXRPretrain:split=train:data_manifest=<dir>:mimic-cxr=<root>:chexpertplus=<root>:rexgradient=<root>
 #   student.pretrained_weights=<path to dinov2_vitb14_pretrain.pth>
 proto:
   enabled: true
   objective: simclr
-  # ProtoSSL ECG's PrototypeContraster: a projector on the raw activations (P -> P -> P / 2), its NT-Xent at a
-  # learnable temperature from 0.07, the two views' losses summed. unlike ECG's, the logit scale is capped at 100
-  # (simclr_max_logit_scale's default, CLIP's)
+  # ProtoSSL ECG's PrototypeContraster: a projector (P -> P -> P / 2), its NT-Xent at a learnable temperature from
+  # 0.07, the two views' losses summed. unlike ECG's, the logit scale is capped at 100 (simclr_max_logit_scale's
+  # default, CLIP's) and the projector's input is each image's activations standardized (simclr_standardize: round 12's
+  # 1-GPU arms, ahead of the raw activations on the bank's probes)
   simclr_projector: true
+  simclr_standardize: true
   simclr_temperature: 0.07
   simclr_learnable_temperature: true
   simclr_center: false
@@ -37,6 +40,7 @@ train:
   OFFICIAL_EPOCH_LENGTH: 480
   num_workers: 24
   patient_pairs: true
+  cxr_augmentation: true
 student:
   arch: vit_base
   patch_size: 14
@@ -50,6 +54,10 @@ optim:
   base_lr: 1.0e-03
 crops:
   global_crops_size: 518
+  # train.cxr_augmentation's crops, vitb14_cxr.yaml's global crops'
+  global_crops_scale:
+  - 0.50
+  - 1.00
   local_crops_number: 0
 evaluation:
   # a teacher checkpoint every 2 epochs; it must divide OFFICIAL_EPOCH_LENGTH x epochs (slurm/train.sh exports the last)
