@@ -73,29 +73,6 @@ ibot:
 proto:
   # ProtoSSL: a ProtoViT prototype bank (on CLS-subtracted patch tokens) replaces the DINO and iBOT heads
   enabled: false
-  # the bank's training objective: "dino" (DINOv2's DINO / iBOT losses on the bank, the keys below) or "simclr"
-  # (ProtoSSL ECG's): SimCLR's NT-Xent on the image-level activation vectors of the two global crops, negatives
-  # from every rank's batch, no teacher targets. simclr keeps the bank regularizers (KoLeo, coherence, separation,
-  # token KoLeo) and takes no local crops, masking, projector, standard heads or image-level target options
-  objective: dino
-  # with simclr: the NT-Xent temperature, or with simclr_learnable_temperature its initial value (a learnable logit
-  # scale 1 / temperature as CLIP's, without weight decay; ProtoSSL ECG's: learnable from 0.07)
-  simclr_temperature: 0.1
-  simclr_learnable_temperature: false
-  # with simclr_learnable_temperature: the logit scale's cap (CLIP's 100, a temperature of 0.01); null = none (ProtoSSL
-  # ECG's)
-  simclr_max_logit_scale: 100
-  # with simclr: ProtoSSL ECG's projector, an MLP on the activations (P -> P -> P / 2, ReLU) whose output NT-Xent
-  # compares; training only, not exported
-  simclr_projector: false
-  # with simclr_projector: each image's activations are standardized over the prototypes first (LayerNorm without
-  # parameters, as proto.projector's): they share most of their value, so a fresh projector maps every image alike.
-  # ProtoSSL ECG's projector read them raw
-  simclr_standardize: false
-  # with simclr: each image's activations are centered over the prototypes before the projector / the cosine (without
-  # a projector, their cosine is then their correlation): every image shares most of its activation value, which
-  # leaves raw cosines all near one
-  simclr_center: true
   n_prototypes: 2048
   n_subprototypes: 4
   radius: 1
@@ -193,11 +170,6 @@ train:
   sinkhorn_knopp_start_iteration: 0
   cell_augmentation: false
   cxr_augmentation: false
-  # ProtoSSL ECG's PCLR positives (needs proto.objective=simclr and CXRPretrain): a sample is a patient, its two global
-  # crops two of their images (CXRPairViews), without augmentation as ProtoSSL ECG's, or with cxr_augmentation each
-  # augmented as a CXR global crop (crops.global_crops_scale); patients with one image are left out. a patient sampled
-  # twice in a batch (at a pass boundary) isn't its own negative
-  patient_pairs: false
 student:
   arch: vit_large
   patch_size: 16

@@ -15,10 +15,8 @@ def collate_data_and_cast(
     n_tokens=None,
     mask_generator=None,
     with_sources=False,
-    with_patients=False,
 ):
-    # ProtoSSL: with_sources, the targets are source dataset ids (CXRPretrain) and are returned as "sources" (B,);
-    # with_patients, they are patient ids (CXRPretrain pairs=patient), returned as "patients" (B,)
+    # ProtoSSL: with_sources, the targets are source dataset ids (CXRPretrain) and are returned as "sources" (B,)
     # dtype = torch.half  # TODO: Remove
 
     n_global_crops = len(samples_list[0][0]["global_crops"])
@@ -26,10 +24,7 @@ def collate_data_and_cast(
 
     collated_global_crops = torch.stack([s[0]["global_crops"][i] for i in range(n_global_crops) for s in samples_list])
 
-    if n_local_crops:
-        collated_local_crops = torch.stack([s[0]["local_crops"][i] for i in range(n_local_crops) for s in samples_list])
-    else:  # ProtoSSL's SimCLR objective takes no local crops
-        collated_local_crops = collated_global_crops.new_empty((0, *collated_global_crops.shape[1:]))
+    collated_local_crops = torch.stack([s[0]["local_crops"][i] for i in range(n_local_crops) for s in samples_list])
 
     B = len(collated_global_crops)
     N = n_tokens
@@ -63,6 +58,4 @@ def collate_data_and_cast(
     }
     if with_sources:
         out["sources"] = torch.tensor([s[1] for s in samples_list], dtype=torch.long)
-    if with_patients:
-        out["patients"] = torch.tensor([s[1] for s in samples_list], dtype=torch.long)
     return out

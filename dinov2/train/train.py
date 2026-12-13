@@ -17,7 +17,6 @@ import torch
 
 from dinov2.data import SamplerType, make_data_loader, make_dataset
 from dinov2.data import collate_data_and_cast, DataAugmentationDINO, CellAugmentationDINO, CXRAugmentationDINO, MaskingGenerator
-from dinov2.data import CXRPairViews
 import dinov2.distributed as distributed
 from dinov2.fsdp import FSDPCheckpointer
 from dinov2.logging import MetricLogger
@@ -164,9 +163,7 @@ def apply_optim_scheduler(optimizer, lr, wd, last_layer_lr, backbone_lr=None):
 
 
 def do_test(cfg, model, iteration):
-    # a SimCLR run trains only the student; its teacher is an unused EMA, so the student is what gets exported
-    # (saved under "teacher", the key the export and check_export read)
-    new_state_dict = (model.student if model.proto_simclr else model.teacher).state_dict()
+    new_state_dict = model.teacher.state_dict()
 
     if distributed.is_main_process():
         iterstring = str(iteration)
@@ -237,12 +234,7 @@ def do_train(cfg, model, resume=False):
         max_num_patches=0.5 * img_size // patch_size * img_size // patch_size,
     )
 
-    if cfg.train.patient_pairs:
-        data_transform = CXRPairViews(
-            global_crops_size=cfg.crops.global_crops_size,
-            global_crops_scale=cfg.crops.global_crops_scale if cfg.train.cxr_augmentation else None,
-        )
-    elif cfg.train.cell_augmentation:
+    if cfg.train.cell_augmentation:
         data_transform = CellAugmentationDINO(
             cfg.crops.global_crops_scale,
             cfg.crops.local_crops_scale,
@@ -269,11 +261,6 @@ def do_train(cfg, model, resume=False):
 
     # ProtoSSL: per-source centering needs each sample's source dataset, the dataset's target (CXRPretrain only)
     per_source = cfg.train.centering == "sinkhorn_knopp_per_source"
-    # ProtoSSL's PCLR positives: the target is the patient (CXRPretrain pairs=patient), whose other images aren't
-    # negatives
-    patient_pairs = cfg.train.patient_pairs
-    if patient_pairs and per_source:
-        raise ValueError("train.patient_pairs and train.centering=sinkhorn_knopp_per_source both need the target")
     collate_fn = partial(
         collate_data_and_cast,
         mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
@@ -282,20 +269,14 @@ def do_train(cfg, model, resume=False):
         mask_generator=mask_generator,
         dtype=inputs_dtype,
         with_sources=per_source,
-        with_patients=patient_pairs,
     )
 
     # setup data loader
 
-    dataset_str = cfg.train.dataset_path
-    if patient_pairs:
-        if not dataset_str.startswith("CXRPretrain:"):
-            raise ValueError("train.patient_pairs pairs the images of CXRPretrain's patients")
-        dataset_str += ":pairs=patient"
     dataset = make_dataset(
-        dataset_str=dataset_str,
+        dataset_str=cfg.train.dataset_path,
         transform=data_transform,
-        target_transform=None if per_source or patient_pairs else lambda _: (),
+        target_transform=None if per_source else lambda _: (),
     )
     record_data(cfg, dataset)
     # sampler_type = SamplerType.INFINITE

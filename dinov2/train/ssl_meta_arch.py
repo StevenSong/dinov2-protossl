@@ -115,85 +115,6 @@ def _scale_grad(x, scale):
     return x.detach() + scale * (x - x.detach())
 
 
-def _gather_with_grad(x):
-    # every rank's rows of x in rank order, and where this rank's start; the gradient flows back to each rank's own
-    # rows (summed over the ranks whose losses read them, which FSDP's gradient average turns into the global mean's)
-    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
-        return x, 0
-    from torch.distributed.nn.functional import all_gather
-
-    return torch.cat(all_gather(x.contiguous())), dist.get_rank() * x.shape[0]
-
-
-@torch.no_grad()
-def _gather(x):
-    # every rank's rows of x in rank order, without gradient
-    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
-        return x
-    out = [torch.empty_like(x) for _ in range(dist.get_world_size())]
-    dist.all_gather(out, x.contiguous())
-    return torch.cat(out)
-
-
-def _nt_xent(z1, z2, logit_scale, groups=None):
-    """
-    SimCLR's NT-Xent over the global batch: z1, z2 (B, D) this rank's L2-normalized embeddings of two views of the
-    same B samples, cosines multiplied by logit_scale (1 / temperature; a float or a learnable scalar). each of the 2B
-    local anchors is classified against the other 2N - 1 views of the N samples on all ranks, its own other view the
-    positive. groups (B,): e.g. patient ids, other samples of an anchor's group are not its negatives (PCLR: two
-    images of a patient). -> (the loss, diagnostics); the loss is, as ProtoSSL ECG's, the sum of the two views' mean
-    losses over the local anchors
-    """
-    all1, offset = _gather_with_grad(z1)
-    all2, _ = _gather_with_grad(z2)
-    n_local = z1.shape[0]
-    rows = torch.arange(n_local, device=z1.device)
-    positives = offset + rows
-    # an anchor's similarity to itself is never a candidate, nor (with groups) its own group's other samples
-    self_mask = torch.zeros(n_local, all1.shape[0], dtype=torch.bool, device=z1.device)
-    self_mask[rows, positives] = True
-    same_group = self_mask
-    if groups is not None:
-        same_group = groups[:, None] == _gather(groups)[None, :]
-    # cross: the positive stays a candidate, the group's other samples don't
-    cross_mask = same_group & ~self_mask
-    losses, accuracy, positive_cos, negative_cos = [], [], [], []
-    for anchor, other_all, same_all in ((z1, all2, all1), (z2, all1, all2)):
-        cross = anchor @ other_all.T  # (B, N), the positive at column offset + i
-        same = anchor @ same_all.T
-        # scaled before masking: a learnable scale's gradient would read 0 x -inf
-        cross_logits = (cross * logit_scale).masked_fill(cross_mask, float("-inf"))
-        same_logits = (same * logit_scale).masked_fill(same_group, float("-inf"))
-        logits = torch.cat((cross_logits, same_logits), dim=1)
-        losses.append(F.cross_entropy(logits, positives))
-        with torch.no_grad():
-            accuracy.append((logits.argmax(1) == positives).float().mean())
-            positive_cos.append(cross[rows, positives].mean())
-            # every candidate but the positive
-            nan = torch.nan
-            negatives = torch.cat((cross.masked_fill(cross_mask, nan), same.masked_fill(same_group, nan)), dim=1)
-            negatives[rows, positives] = torch.nan
-            negative_cos.append(negatives.nanmean())
-    diagnostics = {
-        "diag_simclr_accuracy": torch.stack(accuracy).mean(),
-        "diag_simclr_positive_cos": torch.stack(positive_cos).mean(),
-        "diag_simclr_negative_cos": torch.stack(negative_cos).mean(),
-    }
-    if groups is not None:
-        # the global batch's other samples of an anchor's group, left out of its negatives
-        diagnostics["diag_simclr_masked_group_samples"] = (same_group.sum(1) - 1).float().mean()
-    return losses[0] + losses[1], diagnostics
-
-
-@torch.no_grad()
-def _effective_rank(x):
-    # exp of the entropy of x's normalized singular values (Roy & Vetterli 2007), x (n, d) centered over its rows:
-    # how many directions the rows spread over, from 1 to min(n, d)
-    s = torch.linalg.svdvals((x - x.mean(0)).float())
-    p = s / s.sum().clamp(min=1e-12)
-    return torch.special.entr(p).sum().exp()
-
-
 def _sample_tokens(tokens, n):
     # (B, N, D) -> (B, n, D), n distinct random tokens of each image
     idx = torch.rand(tokens.shape[:2], device=tokens.device).argsort(dim=1)[:, :n]
@@ -223,11 +144,6 @@ class SSLMetaArch(nn.Module):
 
         self.embed_dim = embed_dim
         self.do_proto = cfg.proto.enabled
-        if cfg.proto.objective not in ("dino", "simclr"):
-            raise ValueError(f"proto.objective must be dino or simclr, got {cfg.proto.objective}")
-        self.proto_simclr = self.do_proto and cfg.proto.objective == "simclr"
-        if cfg.train.patient_pairs and not self.proto_simclr:
-            raise ValueError("train.patient_pairs are SimCLR positives: set proto.enabled and proto.objective=simclr")
         if cfg.proto.projector not in (False, True, "image"):
             raise ValueError(f"proto.projector must be false, true or image, got {cfg.proto.projector}")
         # which paths of the bank go through a projector
@@ -245,32 +161,9 @@ class SSLMetaArch(nn.Module):
         self.do_ibot = cfg.ibot.loss_weight > 0
         self.ibot_separate_head = cfg.ibot.separate_head
 
-        if self.proto_simclr:
-            # SimCLR's two views and nothing of DINO's: the options below only exist for the DINO / iBOT targets
-            unused = {
-                "ibot.loss_weight": cfg.ibot.loss_weight > 0,
-                "ibot.mask_sample_probability": cfg.ibot.mask_sample_probability > 0,
-                "crops.local_crops_number": cfg.crops.local_crops_number > 0,
-                "proto.projector": bool(cfg.proto.projector),
-                "proto.cls_head": cfg.proto.cls_head,
-                "proto.patch_ibot_head": cfg.proto.patch_ibot_head,
-                "proto.image_standardize": cfg.proto.image_standardize,
-                "proto.cluster_loss_weight": cfg.proto.cluster_loss_weight != 0,
-            }
-            if any(unused.values()):
-                keys = ", ".join(k for k, v in unused.items() if v)
-                raise ValueError(f"proto.objective=simclr doesn't use {keys}: set them to 0 / false")
-            max_scale = cfg.proto.simclr_max_logit_scale
-            learnable = cfg.proto.simclr_learnable_temperature
-            if learnable and max_scale is not None and max_scale < 1 / cfg.proto.simclr_temperature:
-                raise ValueError("proto.simclr_max_logit_scale is below the initial logit scale 1 / simclr_temperature")
-            if cfg.proto.simclr_standardize and not cfg.proto.simclr_projector:
-                raise ValueError("proto.simclr_standardize standardizes simclr_projector's input: set simclr_projector")
-            if cfg.proto.simclr_temperature <= 0:
-                raise ValueError(f"proto.simclr_temperature must be > 0, got {cfg.proto.simclr_temperature}")
         if self.do_proto:
             # the prototype bank replaces both MLP heads, its own KoLeo replaces the CLS one
-            if not self.do_dino and not self.proto_simclr:
+            if not self.do_dino:
                 raise ValueError("proto.enabled needs the DINO loss (dino.loss_weight > 0)")
             if self.ibot_separate_head:
                 raise ValueError("proto.enabled shares the prototype bank with iBOT, set ibot.separate_head=false")
@@ -369,14 +262,6 @@ class SSLMetaArch(nn.Module):
                 radius=cfg.proto.radius,
                 chunk_size=cfg.proto.chunk_size,
                 projectors=projectors,
-                simclr_projector=self.proto_simclr and cfg.proto.simclr_projector,
-                simclr_standardize=cfg.proto.simclr_standardize,
-                simclr_logit_scale_init=(
-                    1 / cfg.proto.simclr_temperature
-                    if self.proto_simclr and cfg.proto.simclr_learnable_temperature
-                    else None
-                ),
-                simclr_max_logit_scale=cfg.proto.simclr_max_logit_scale,
             )
             # DINOv2's own heads next to the bank, each with its own softmax centering
             if self.proto_cls_head:
@@ -403,7 +288,7 @@ class SSLMetaArch(nn.Module):
                     )
                 self.patch_ibot_loss = iBOTPatchLoss(cfg.ibot.head_n_prototypes)
 
-        if self.do_dino or self.do_ibot or self.proto_simclr:
+        if self.do_dino or self.do_ibot:
             student_model_dict["dino_head"] = dino_head()
             teacher_model_dict["dino_head"] = dino_head()
 
@@ -544,8 +429,6 @@ class SSLMetaArch(nn.Module):
         return teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered
 
     def forward_backward(self, images, teacher_temp, head_teacher_temp=None, centering=None):
-        if self.proto_simclr:
-            return self.forward_backward_simclr(images)
         if self.do_proto:
             return self.forward_backward_proto(images, teacher_temp, head_teacher_temp, centering=centering)
 
@@ -737,80 +620,6 @@ class SSLMetaArch(nn.Module):
 
             # accumulate loss
             loss_accumulator += self.ibot_loss_weight * ibot_patch_loss
-
-        self.backprop_loss(loss_accumulator)
-
-        self.fsdp_synchronize_streams()
-
-        return loss_dict
-
-    def forward_backward_simclr(self, images):
-        """
-        forward_backward with proto.objective=simclr (ProtoSSL ECG's objective): SimCLR's NT-Xent between the bank's
-        image-level activation vectors of each image's two (unmasked) global crops, against every rank's crops, plus
-        forward_backward_proto's bank regularizers. no teacher forward: the teacher is only the student's EMA, the
-        weights exported. keys starting with "diag_" are diagnostics, not losses
-        """
-        from protossl_rad.prototypes import subtract_cls
-
-        n_global_crops = 2
-        device = next(self.student.parameters()).device
-        global_crops = images["collated_global_crops"].to(device, non_blocking=True)
-        patch_size = self.cfg.student.patch_size
-        global_grid = (global_crops.shape[-2] // patch_size, global_crops.shape[-1] // patch_size)
-
-        loss_dict = {}
-        student_out = self.student.backbone(global_crops, is_training=True)
-        tokens = subtract_cls(student_out["x_norm_clstoken"], student_out["x_norm_patchtokens"])
-        head_out = self.student.dino_head(
-            {"global": (_scale_grad(tokens, self.cfg.proto.backbone_grad_scale), global_grid)},
-            regularize=True,
-            coherence_margin=self.cfg.proto.coherence_margin,
-            subprototype_max_cos=self.cfg.proto.subprototype_max_cos,
-            simclr=True,
-            simclr_center=self.cfg.proto.simclr_center,
-        )
-        activations = head_out["global"].float()  # (2B, P), crop-major
-        # simclr_projector's output, else the activations (either centered over the prototypes with simclr_center)
-        z = head_out["global_simclr"].float()
-        z1, z2 = F.normalize(z, dim=-1).chunk(n_global_crops)
-        # a learnable logit scale (simclr_learnable_temperature), else 1 / the fixed temperature
-        logit_scale = head_out.get("simclr_logit_scale", 1 / self.cfg.proto.simclr_temperature)
-        loss_dict["diag_simclr_temperature"] = 1 / torch.as_tensor(logit_scale, device=device).detach().float()
-        # with train.patient_pairs the two crops are two images of a patient, whose other images aren't negatives
-        patients = images["patients"].to(device, non_blocking=True) if "patients" in images else None
-        simclr_loss, simclr_diagnostics = _nt_xent(z1, z2, logit_scale, groups=patients)
-        loss_dict["simclr_loss"] = simclr_loss
-        loss_dict.update(simclr_diagnostics)
-        loss_accumulator = simclr_loss
-
-        koleo_loss = self.proto_koleo_loss_weight * head_out["koleo"]
-        coherence_loss = self.proto_coherence_loss_weight * head_out["coherence"]
-        loss_dict["koleo_loss"] = koleo_loss
-        loss_dict["coherence_loss"] = coherence_loss
-        loss_accumulator = loss_accumulator + koleo_loss + coherence_loss
-        if "separation" in head_out:
-            separation_loss = self.proto_separation_loss_weight * head_out["separation"]
-            loss_dict["separation_loss"] = separation_loss
-            loss_accumulator = loss_accumulator + separation_loss
-        if self.proto_token_koleo_loss_weight > 0:
-            sampled = _sample_tokens(tokens, self.cfg.proto.token_koleo_tokens_per_image).float()
-            token_koleo_loss = self.proto_token_koleo_loss_weight * sum(
-                self.token_koleo_loss(crop.flatten(0, 1)) for crop in sampled.chunk(n_global_crops)
-            )
-            loss_dict["token_koleo_loss"] = token_koleo_loss
-            loss_accumulator = loss_accumulator + token_koleo_loss
-        loss_dict.update({f"diag_{k}": v for k, v in head_out.items() if k.startswith("bank_")})
-        with torch.no_grad():
-            # as forward_backward_proto's (there on the teacher's tokens and activations)
-            loss_dict["diag_token_alignment"] = F.normalize(tokens.float(), dim=-1).mean(1).norm(dim=-1).mean()
-            loss_dict["diag_bank_batch_winners"] = activations.argmax(-1).unique().numel() * torch.ones(
-                (), device=device
-            )
-            # how many directions the embeddings spread over, per crop of this rank's batch (so at most its size):
-            # low when a few prototypes carry the whole code
-            codes = F.normalize(activations - activations.mean(-1, keepdim=True), dim=-1).chunk(n_global_crops)
-            loss_dict["diag_activation_effective_rank"] = sum(_effective_rank(c) for c in codes) / n_global_crops
 
         self.backprop_loss(loss_accumulator)
 
@@ -1172,12 +981,8 @@ class SSLMetaArch(nn.Module):
             torch.cuda.synchronize()
             # every FSDP root and its nested instances use the teacher backbone's streams. torch >= 2.1 has no
             # _streams dict: these are the attributes FSDP's lazy init shares from a root to its nested instances
-            # proto.objective=simclr never runs the teacher (its FSDP roots are not initialized): there the student
-            # backbone's streams, shared with the student's other roots
-            source = self.student.backbone if self.proto_simclr else self.teacher.backbone
-            models = [*self.student.values(), *([] if self.proto_simclr else self.teacher.values())]
-            streams = {name: getattr(source, name) for name in _FSDP_STREAM_ATTRS}
-            roots = [m for m in models if m is not source]
+            streams = {name: getattr(self.teacher.backbone, name) for name in _FSDP_STREAM_ATTRS}
+            roots = [*self.student.values(), *(m for k, m in self.teacher.items() if k != "backbone")]
             for root in roots:
                 for state in _get_fsdp_states(root):
                     for name, stream in streams.items():
