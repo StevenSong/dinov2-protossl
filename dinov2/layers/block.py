@@ -260,6 +260,10 @@ def drop_add_residual_stochastic_depth_list(
 
     outputs = []
     for x, brange, residual, residual_scale_factor in zip(x_list, branges, residual_list, residual_scale_factors):
+        if scaling_vector is not None and x._is_view():
+            # ProtoSSL: scaled_index_add writes into x, and autograd forbids that on the views a block without stochastic
+            # depth returns (attn_bias.split), e.g. block 0 of a drop path rate rising linearly from 0
+            x = x.clone()
         outputs.append(add_residual(x, brange, residual, residual_scale_factor, scaling_vector).view_as(x))
     return outputs
 
