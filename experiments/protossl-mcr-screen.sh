@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Screen for the next ProtoSSL MCR recipe: the bank under DINOv2 projector heads, with a usage term on the bank. Each
-# arm is ProtoSSL MCR's recipe (experiments/protossl-mcr.sh: 8 GPUs x 40 on 2 whole nodes, its schedule, init, data
-# mcr-v2 and seed) with drop path 0.1 linear by depth, stopped at iteration 9,209 (train.stop_iteration, the schedules
+# arm is ProtoSSL MCR's recipe (experiments/protossl-mcr.sh: 8 GPUs x 40 on 2 whole nodes, nvl03 + nvl04, so the arms
+# queue one after another; its schedule, init, data mcr-v2 and seed) with drop path 0.1 linear by depth, stopped at iteration 9,209 (train.stop_iteration, the schedules
 # still those of the full 76,750) so its teacher checkpoints (3,069 / 6,139 / 9,209) line up with ProtoSSL MCR's and
 # the detached-bank run's, and 9,209 is also a full checkpoint the arms we extend can resume from. Each is stage
 # learn-prototypes of pretrain/protossl-mcr-screen-<arm> at seed 0 (slurm/train.sh), skipped if its latest run has
@@ -59,7 +59,7 @@ done
 for arm in "${selected[@]}"; do
   run=pretrain/protossl-mcr-screen-$arm
   read -ra overrides <<<"${arms[$arm]}"
-  where=() resume=() stop=$SCREEN_STOP
+  where=(--nodelist=kg35-nvl03,kg35-nvl04) resume=() stop=$SCREEN_STOP
   if ((extend)); then
     # the screen run's checkpoints are rank-sharded on its nodes' local disks
     version=$(readlink -f $SHARED/runs/seed$SEED/$run/learn-prototypes/latest)
