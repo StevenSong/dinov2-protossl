@@ -30,15 +30,26 @@
 # last teacher checkpoint and its export (checked against it by dinov2/train/check_export.py) as
 # teacher_checkpoint.pth and protossl_export.pth; then it checks that training used the recorded config, writes
 # run.json and points latest there.
+#
+# --resume-from <version dir>: continue a finished run of this stage that stopped earlier (train.stop_iteration), with
+# the same options otherwise, inputs and code (stage_run checks): every node starts from a copy of that job's
+# node-local output dir, so the job must run on the same nodes (--nodelist), which hold its ranks' checkpoints.
 set -euo pipefail
 
 [[ -n ${SLURM_JOB_ID:-} && -n ${PROTOSSL_DINO_COMMIT:-} ]] ||
   { echo "run through slurm/submit.sh (needs a Slurm job and slurm/job.sh's env)" >&2; exit 1; }
-usage="usage: slurm/train.sh <dataset>/<experiment> <seed> --config-file <yaml> [key=value ...]
-  (overrides without train.seed and train.output_dir)"
+usage="usage: slurm/train.sh <dataset>/<experiment> <seed> [--resume-from <version dir>] --config-file <yaml> \
+  [key=value ...] (overrides without train.seed and train.output_dir)"
 (($# >= 4)) || { echo "$usage" >&2; exit 1; }
 run=$1 seed=$2
 shift 2
+resume=()
+if [[ $1 == --resume-from ]]; then
+  [[ -f ${2:-}/run.json ]] || { echo "--resume-from needs a finished run's version dir, got ${2:-}" >&2; exit 1; }
+  resume=(--resume-from "$2")
+  shift 2
+fi
+(($# >= 2)) || { echo "$usage" >&2; exit 1; }
 [[ $run =~ ^[a-z0-9.-]+/[a-z0-9.-]+$ ]] || { echo "bad <dataset>/<experiment> $run" >&2; exit 1; }
 [[ $seed =~ ^[0-9]+$ ]] || { echo "bad seed $seed" >&2; exit 1; }
 [[ $1 == --config-file && -n $2 ]] || { echo "$usage" >&2; exit 1; }
@@ -62,8 +73,8 @@ gpus_per_node=${SLURM_GPUS_ON_NODE:-0}
 ((SLURM_NTASKS <= 8)) || { echo "at most 8 GPUs per job (cluster policy)" >&2; exit 1; }
 
 res=$(python -m dinov2.train.stage_run begin "$shared/runs/seed$seed/$run/learn-prototypes" \
-  --world-size "$SLURM_NTASKS" "${args[@]}" | tail -n 1)
-read -r action dest <<<"$res"
+  --world-size "$SLURM_NTASKS" "${resume[@]}" "${args[@]}" | tail -n 1)
+read -r action dest resume_job <<<"$res"
 if [[ $action == skip ]]; then
   echo "learn-prototypes: SKIP, $dest ran with these options, inputs and code"
   exit 0
@@ -129,8 +140,8 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 # Runs as each srun task. DINOv2 takes rank/world size from SLURM_* and uses CUDA device
 # SLURM_LOCALID among the node's visible GPUs; the task is pinned to that GPU's socket.
 train_task() {
-  local out=$1 reverse=$2
-  shift 2
+  local out=$1 reverse=$2 resuming=$3
+  shift 3
   local gpus idx bus first pkg cpus i
   IFS=, read -ra gpus <<<"$CUDA_VISIBLE_DEVICES"
   if ((reverse && SLURM_NODEID % 2)); then
@@ -151,11 +162,28 @@ train_task() {
     sed -E 's|.*/cpu([0-9]+)/.*|\1|' | sort -n | paste -sd,)
   echo "$(hostname) rank $SLURM_PROCID: GPU $idx ($bus), socket $pkg, CUDA_VISIBLE_DEVICES $CUDA_VISIBLE_DEVICES"
   mkdir -p "$out"
+  # train.py would silently start over without this rank's checkpoint (another node order than the resumed job's)
+  if ((resuming)) && [[ ! -f $out/last_checkpoint.rank_$SLURM_PROCID ]]; then
+    echo "$(hostname) rank $SLURM_PROCID: no checkpoint of this rank in $out to resume from" >&2
+    exit 1
+  fi
   exec taskset -c "$cpus" python dinov2/train/train.py --output-dir "$out" "$@"
 }
 
+resuming=0
+if [[ -n ${resume_job:-} ]]; then
+  resuming=1
+  echo "resuming job $resume_job's run from its output dir on every node"
+  # one task per node: a copy (not links) of the earlier job's output dir, whose files train.py appends to
+  srun --ntasks-per-node=1 --kill-on-bad-exit=1 bash -c "set -euo pipefail
+    src=$(printf %q "$root/staging/$resume_job/learn-prototypes")
+    [[ -d \$src ]] || { echo \"\$(hostname): no \$src\" >&2; exit 1; }
+    mkdir -p $(printf %q "$(dirname "$out")")
+    cp -a \"\$src\" $(printf %q "$out")"
+fi
+
 srun --kill-on-bad-exit=1 --cpu-bind=none \
-  bash -c "set -euo pipefail; $(declare -f train_task); train_task $(printf '%q ' "$out" "$reverse_odd_nodes" "${args[@]}")"
+  bash -c "set -euo pipefail; $(declare -f train_task); train_task $(printf '%q ' "$out" "$reverse_odd_nodes" "$resuming" "${args[@]}")"
 
 # The batch step runs on the first node, which holds rank 0 and so the teacher checkpoints.
 last=$(find "$out/eval" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)

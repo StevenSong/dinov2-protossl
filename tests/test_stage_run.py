@@ -29,12 +29,17 @@ def run_inputs(tmp_path):
     return opts, weights, manifest
 
 
-def begin(stage_dir, opts, world_size=4, job="1", code=CODE):
-    return stage_run.begin(stage_dir, CONFIG, opts, world_size, job, "commit", code)
+def begin(stage_dir, opts, world_size=4, job="1", code=CODE, resume_from=None):
+    action, version, resume_job = stage_run.begin(
+        stage_dir, CONFIG, opts, world_size, job, "commit", code, resume_from
+    )
+    assert (resume_job is not None) == (resume_from is not None)
+    return action, version
 
 
 def finished(version):
     (version / "protossl_export.pth").write_bytes(b"export")
+    (version / "teacher_checkpoint.pth").write_bytes(b"teacher " + version.name.encode())
     finish(version)
     return version
 
@@ -99,11 +104,44 @@ def test_cli_takes_slurm_train_sh_argument_order(tmp_path, run_inputs, monkeypat
     monkeypatch.setenv("SLURM_JOB_ID", "9")
     monkeypatch.setenv("PROTOSSL_DINO_COMMIT", "commit")
     monkeypatch.setattr(stage_runs, "code_fingerprint", lambda repo, commit, paths: CODE)
-    monkeypatch.setattr(stage_run, "begin", lambda *a: calls.append(a) or ("run", tmp_path))
+    monkeypatch.setattr(stage_run, "begin", lambda *a: calls.append(a) or ("run", tmp_path, a[-1] and "5"))
     argv = ["begin", str(tmp_path / "stage"), "--world-size", "8", "--config-file", CONFIG, *opts]
     stage_run.main(argv)
-    assert calls == [(tmp_path / "stage", CONFIG, opts, 8, "9", "commit", CODE)]
+    assert calls == [(tmp_path / "stage", CONFIG, opts, 8, "9", "commit", CODE, None)]
     assert capsys.readouterr().out.split() == ["run", str(tmp_path)]
+    # with --resume-from, also the job to resume from
+    stage_run.main(argv[:4] + ["--resume-from", str(tmp_path / "v1-5")] + argv[4:])
+    assert calls[-1][-1] == tmp_path / "v1-5"
+    assert capsys.readouterr().out.split() == ["run", str(tmp_path), "5"]
     for bad in ["--no-such-flag", "not-an-override"]:
         with pytest.raises(SystemExit):
             stage_run.main(argv + [bad])
+
+
+def test_resume_from_an_earlier_stop(tmp_path, run_inputs):
+    # a run continues another of the same options but an earlier train.stop_iteration, inputs and code; the earlier
+    # run's teacher checkpoint becomes an input, so the same continuation is skipped once it finished
+    opts, _, _ = run_inputs
+    stage = tmp_path / "stage"
+    screen = finished(begin(stage, opts + ["train.stop_iteration=3069"])[1])
+    longer = opts + ["train.stop_iteration=6139"]
+    action, version, resume_job = stage_run.begin(stage, CONFIG, longer, 4, "2", "commit", CODE, screen)
+    assert action == "run" and resume_job == "1"
+    inputs = json.loads((version / ".run.json.pending").read_text())["inputs"]
+    assert sorted(inputs) == ["data_manifest", "pretrained_weights", "resumed_from"]
+    assert inputs["resumed_from"]["path"] == str((screen / "teacher_checkpoint.pth").resolve())
+    finished(version)
+    assert begin(stage, longer, job="3", resume_from=screen) == ("skip", version)
+    # resuming into the schedule's end (no stop) is a later stop too
+    assert begin(stage, opts, job="4", resume_from=screen)[0] == "run"
+    bad = {
+        "other options": lambda: begin(stage, longer + ["optim.base_lr=1e-4"], job="5", resume_from=screen),
+        "stop later": lambda: begin(stage, opts + ["train.stop_iteration=3069"], job="6", resume_from=screen),
+        "other code": lambda: begin(stage, longer, job="7", resume_from=screen, code={**CODE, "uv.lock": "e" * 40}),
+        "other GPUs": lambda: begin(stage, longer, world_size=8, job="8", resume_from=screen),
+        "not a finished run": lambda: begin(stage, longer, job="9", resume_from=tmp_path / "nothing"),
+    }
+    for name, attempt in bad.items():
+        with pytest.raises(ValueError):
+            attempt()
+        print("rejected:", name)
