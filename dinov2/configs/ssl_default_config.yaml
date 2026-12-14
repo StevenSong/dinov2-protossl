@@ -145,14 +145,26 @@ proto:
   # that prototype onto a real patch token (and the token toward it). 0 = off; diag_cluster_similarity is logged
   # either way
   cluster_loss_weight: 0.0
+  # usage term (MSN's mean-entropy maximization, over a running window): each student global crop's activations
+  # softmaxed at usage_temp, the two crops of an image averaged, averaged per source (with train.centering=
+  # sinkhorn_knopp_per_source, else over all images) over the global batch and mixed into a running per-source usage
+  # estimate (momentum usage_momentum). its gradient is that estimate's entropy's, divided by 1 - usage_momentum (so
+  # usage_loss_weight doesn't depend on it), and maximizes it: it moves usage toward prototypes the population has
+  # used little lately, and doesn't make two images differ. only the prototypes get its gradient (it matches detached
+  # tokens), so the encoder is shaped by the bank's DINO / iBOT losses only. with a projector nothing else balances
+  # the bank's usage. 0 = off; with usage_temp set, the diag_usage_* entropies are logged either way
+  usage_loss_weight: 0.0
+  usage_temp: null
+  usage_momentum: 0.99
   # cls_head: DINOv2's DINO head (dino.head_*) on the CLS token next to the bank, with DINOv2's CLS KoLeo
   # (dino.koleo_loss_weight). both standard heads use softmax centering, as DINOv2's defaults
   cls_head: false
   # patch_ibot_head: DINOv2's iBOT head (ibot.head_*) on the masked patch tokens next to the bank's iBOT
   patch_ibot_head: false
   # teacher temperatures of cls_head's and patch_ibot_head's targets, and of the bank's image-level targets when they
-  # come through a projector or image_standardize, warmed up over teacher.warmup_teacher_temp_epochs as the bank's:
-  # without a projector the bank's targets want a far lower temperature than DINOv2's heads.
+  # come through a projector or image_standardize, and of its iBOT targets when they come through a projector, warmed
+  # up over teacher.warmup_teacher_temp_epochs as the bank's: without a projector the bank's targets want a far lower
+  # temperature than DINOv2's heads.
   # null = teacher.warmup_teacher_temp / teacher.teacher_temp
   head_warmup_teacher_temp: null
   head_teacher_temp: null
@@ -168,6 +180,10 @@ train:
   centering: "centering" # or "sinkhorn_knopp", or (ProtoSSL, CXRPretrain only) "sinkhorn_knopp_per_source"
   # ProtoSSL: with a Sinkhorn-Knopp centering, softmax centering ("centering") before this iteration
   sinkhorn_knopp_start_iteration: 0
+  # the last iteration trained, with every schedule still that of the full optim.epochs, so a short run is the start
+  # of the full one (and can resume into it). a teacher checkpoint iteration (evaluation.eval_period_iterations), so
+  # slurm/train.sh exports it. null = the schedule's end
+  stop_iteration: null
   cell_augmentation: false
   cxr_augmentation: false
 student:

@@ -115,6 +115,45 @@ def _scale_grad(x, scale):
     return x.detach() + scale * (x - x.detach())
 
 
+# rows of the running usage estimate: source ids must be below this
+_MAX_USAGE_SOURCES = 8
+
+
+def _usage_loss(activations, sources, estimate, *, temp, momentum, n_crops):
+    """
+    the bank usage term (proto.usage_*). activations (n_crops * B, P) crop-major, of this rank's images; sources (B,)
+    source ids or None (one group); estimate (_MAX_USAGE_SOURCES, P) the running per-source usage, updated in place
+    (all zeros = a source not seen yet). returns the loss to backpropagate on this rank, its value (the same on every
+    rank) and the diagnostics
+    """
+    n_images, n_prototypes = activations.shape[0] // n_crops, activations.shape[1]
+    usage = F.softmax(activations.float() / temp, dim=-1)
+    diagnostics = {"diag_usage_image_entropy": torch.special.entr(usage.detach()).sum(-1).mean()}
+    usage = usage.view(n_crops, n_images, n_prototypes).mean(0)  # an image's crops count once
+    if sources is None:
+        sources = torch.zeros(n_images, dtype=torch.long, device=usage.device)
+    if n_images and int(sources.max()) >= _MAX_USAGE_SOURCES:
+        raise ValueError(f"the usage term takes at most {_MAX_USAGE_SOURCES} sources")
+    sums = usage.new_zeros(_MAX_USAGE_SOURCES, n_prototypes).index_add(0, sources, usage)
+    counts = _all_reduce(torch.bincount(sources, minlength=_MAX_USAGE_SOURCES).float())
+    # the global batch's sums, with gradient through this rank's images only
+    sums = _all_reduce(sums.detach().clone()) + (sums - sums.detach())
+    present = counts > 0
+    batch = sums[present] / counts[present, None]
+    with torch.no_grad():
+        previous = estimate[present]
+        previous = torch.where(previous.sum(-1, keepdim=True) > 0, previous, batch)  # a new source starts here
+        mixed = momentum * previous + (1 - momentum) * batch
+        estimate[present] = mixed
+    # the gradient of -H(mixed) / (1 - momentum) with respect to batch is log(mixed) + 1, and the softmax drops the 1
+    value = (batch * mixed.clamp_min(1e-12).log()).sum(-1).mean()
+    diagnostics["diag_usage_batch_entropy"] = torch.special.entr(batch.detach()).sum(-1).mean()
+    diagnostics["diag_usage_window_entropy"] = torch.special.entr(mixed).sum(-1).mean()
+    # FSDP averages the ranks' gradients, and each rank's carries only its own images' share of the global term's
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    return world * value, value.detach(), diagnostics
+
+
 def _sample_tokens(tokens, n):
     # (B, N, D) -> (B, n, D), n distinct random tokens of each image
     idx = torch.rand(tokens.shape[:2], device=tokens.device).argsort(dim=1)[:, :n]
@@ -193,6 +232,14 @@ class SSLMetaArch(nn.Module):
                 raise ValueError("proto.backbone_grad_scale=0 needs proto.cls_head or proto.patch_ibot_head")
             if cfg.proto.cluster_loss_weight < 0:
                 raise ValueError(f"proto.cluster_loss_weight must be >= 0, got {cfg.proto.cluster_loss_weight}")
+            if cfg.proto.usage_loss_weight < 0:
+                raise ValueError(f"proto.usage_loss_weight must be >= 0, got {cfg.proto.usage_loss_weight}")
+            if cfg.proto.usage_loss_weight > 0 and cfg.proto.usage_temp is None:
+                raise ValueError("proto.usage_loss_weight needs proto.usage_temp")
+            if cfg.proto.usage_temp is not None and cfg.proto.usage_temp <= 0:
+                raise ValueError(f"proto.usage_temp must be > 0, got {cfg.proto.usage_temp}")
+            if not 0 <= cfg.proto.usage_momentum < 1:
+                raise ValueError(f"proto.usage_momentum must be in [0, 1), got {cfg.proto.usage_momentum}")
 
         logger.info("OPTIONS -- DINO")
         if self.do_dino:
@@ -236,6 +283,9 @@ class SSLMetaArch(nn.Module):
             self.proto_bank_ibot_loss_weight = (
                 cfg.ibot.loss_weight if cfg.proto.bank_ibot_loss_weight is None else cfg.proto.bank_ibot_loss_weight
             )
+            if cfg.proto.usage_temp is not None:
+                # the usage term's running per-source estimate, checkpointed with the model (as DINOLoss's center)
+                self.register_buffer("proto_usage", torch.zeros(_MAX_USAGE_SOURCES, cfg.proto.n_prototypes))
             self.proto_activation_koleo_loss_weight = cfg.proto.activation_koleo_loss_weight
             if self.proto_activation_koleo_loss_weight > 0:
                 self.activation_koleo_loss = KoLeoLoss()
@@ -674,6 +724,7 @@ class SSLMetaArch(nn.Module):
         image_loss = self.proto_image_loss_weight > 0
         activation_koleo = self.proto_activation_koleo_loss_weight > 0
         cluster_loss_weight = self.cfg.proto.cluster_loss_weight
+        usage_temp, usage_loss_weight = self.cfg.proto.usage_temp, self.cfg.proto.usage_loss_weight
 
         def softmax_inputs(out, name, kind):
             # out[name] -> the softmax inputs: a projector's outputs, standardized activations, or scaled activations
@@ -730,7 +781,8 @@ class SSLMetaArch(nn.Module):
                 n_global_crops=n_global_crops,
                 n_masked_patches=n_masked_patches,
                 n_masked_patches_tensor=n_masked_patches_tensor,
-                teacher_temp=teacher_temp,
+                # the iBOT targets' temperature: a patch projector's are DINOv2-head outputs, as cls_head's
+                teacher_temp=head_teacher_temp if self.proto_patch_projector else teacher_temp,
                 image_teacher_temp=image_temp,
                 sources=global_sources,
                 masked_sources=masked_sources,
@@ -813,8 +865,11 @@ class SSLMetaArch(nn.Module):
         backbone_grad_scale = self.cfg.proto.backbone_grad_scale
         bank_global_tokens = _scale_grad(student_global_tokens, backbone_grad_scale)
         image_queries = {}
-        if image_loss or activation_koleo or cluster_loss_weight > 0:
+        if image_loss or activation_koleo or cluster_loss_weight > 0 or usage_temp is not None:
             image_queries["global"] = (bank_global_tokens, global_grid)
+        if usage_loss_weight > 0:
+            # the same activations as "global", but only the prototypes get the usage term's gradient
+            image_queries["usage"] = (student_global_tokens.detach(), global_grid)
         if n_local_crops > 0 and image_loss:
             student_local_tokens = subtract_cls(
                 student_local_out["x_norm_clstoken"], student_local_out["x_norm_patchtokens"]
@@ -831,7 +886,28 @@ class SSLMetaArch(nn.Module):
             coherence_margin=self.cfg.proto.coherence_margin,
             subprototype_max_cos=self.cfg.proto.subprototype_max_cos,
             similarities="global" in image_queries,
+            unprojected=("usage",),
         )
+        if usage_temp is not None:
+            # with weight 0 only the diagnostics, from the global crops' activations (the same values)
+            if "usage" in image_queries:
+                del image_queries["usage"]
+                student_head_out.pop("usage_similarities")
+                usage_activations = student_head_out.pop("usage")
+            else:
+                usage_activations = student_head_out.get("global_activations", student_head_out["global"]).detach()
+            usage_loss, usage_value, usage_diagnostics = _usage_loss(
+                usage_activations,
+                global_sources[: global_crops.shape[0] // n_global_crops] if global_sources is not None else None,
+                self.proto_usage,
+                temp=usage_temp,
+                momentum=self.cfg.proto.usage_momentum,
+                n_crops=n_global_crops,
+            )
+            loss_dict.update(usage_diagnostics)
+            if usage_loss_weight > 0:
+                loss_dict["usage_loss"] = usage_loss_weight * usage_value
+                loss_accumulator += usage_loss_weight * usage_loss
         if "global" in image_queries:
             # ProtoViT's cluster term with the teacher's assignment as the label: the best single subprototype
             # similarity of each crop's target prototype

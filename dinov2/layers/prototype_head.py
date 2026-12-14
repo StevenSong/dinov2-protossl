@@ -58,6 +58,7 @@ class PrototypeHead(nn.Module):
         coherence_margin: float = 0.0,
         subprototype_max_cos: float | None = None,
         similarities: bool = False,
+        unprojected: tuple[str, ...] = (),
     ) -> dict[str, torch.Tensor]:
         """
         image_queries: name -> (tokens (B, N, D), grid), image-level matching -> activations (B, P)
@@ -68,7 +69,7 @@ class PrototypeHead(nn.Module):
         similarities: also return each image query's per-subprototype matched similarities (B, P, K) as
             out[f"{name}_similarities"]
         where its kind has a projector, out[name] is the projector's output and out[f"{name}_activations"] the
-            activations
+            activations, except for the queries named in unprojected (out[name] = their activations)
         """
         bank = self.last_layer
         out = {}
@@ -82,7 +83,7 @@ class PrototypeHead(nn.Module):
         if self.projectors is not None:
             kinds = {**{name: "image" for name in image_queries}, **{name: "patch" for name in patch_queries or {}}}
             for name, kind in kinds.items():
-                if kind in self.projectors:
+                if kind in self.projectors and name not in unprojected:
                     out[f"{name}_activations"] = out[name]
                     out[name] = self.projectors[kind](out[name])
         if regularize:

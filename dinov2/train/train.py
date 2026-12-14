@@ -191,6 +191,20 @@ def record_data(cfg, dataset):
     logger.info(f"data: {record}")
 
 
+def end_iteration(cfg, max_iter):
+    # the number of iterations a run trains (train.stop_iteration + 1, else the schedule's max_iter)
+    stop = cfg.train.stop_iteration
+    if stop is None:
+        return max_iter
+    period = cfg.evaluation.eval_period_iterations
+    if not 0 <= stop < max_iter or period <= 0 or (stop + 1) % period:
+        raise ValueError(
+            f"train.stop_iteration {stop} must be a teacher checkpoint iteration (evaluation.eval_period_iterations"
+            f" {period}) before the schedule's end ({max_iter})"
+        )
+    return stop + 1
+
+
 def do_train(cfg, model, resume=False):
     model.train()
     inputs_dtype = torch.half
@@ -216,6 +230,8 @@ def do_train(cfg, model, resume=False):
 
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH
+    # iterations this run trains through; the schedules keep max_iter
+    end_iter = end_iteration(cfg, max_iter)
 
     periodic_checkpointer = PeriodicCheckpointer(
         checkpointer,
@@ -307,11 +323,11 @@ def do_train(cfg, model, resume=False):
         data_loader,
         10,
         header,
-        max_iter,
+        end_iter,
         start_iter,
     ):
         current_batch_size = data["collated_global_crops"].shape[0] / 2
-        if iteration > max_iter:
+        if iteration > end_iter:
             return
 
         # apply schedules

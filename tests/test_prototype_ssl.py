@@ -112,10 +112,10 @@ def cross_entropy(targets, logits):
     return -(targets * F.log_softmax(logits / STUDENT_TEMP, dim=-1)).sum(-1)
 
 
-def manual_loss(model, data, image_temp=TEACHER_TEMP):
+def manual_loss(model, data, image_temp=TEACHER_TEMP, patch_temp=TEACHER_TEMP):
     """
-    the training objective written out with the bank called directly, first step (centers are still 0).
-    image_temp: the teacher temperature of the bank's image-level targets
+    the training objective written out with the bank called directly, first step (centers are still 0, the usage
+    estimate empty). image_temp, patch_temp: the teacher temperatures of the bank's image-level and iBOT targets
     """
     student, teacher, cfg = model.student, model.teacher, model.cfg
     s_bank, t_bank = student.dino_head.last_layer, teacher.dino_head.last_layer
@@ -176,7 +176,7 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
         if patch_correlation:  # centered per prototype over the masked patches (no sources: one group)
             t_ibot = standardized(t_ibot - t_ibot.mean(0))
         else:
-            t_ibot = F.softmax(bank_logits(teacher.dino_head, t_ibot, "patch") / TEACHER_TEMP, -1)
+            t_ibot = F.softmax(bank_logits(teacher.dino_head, t_ibot, "patch") / patch_temp, -1)
 
     s_global, s_local = student.backbone(
         [data["collated_global_crops"], data["collated_local_crops"]], masks=[masks, None]
@@ -257,6 +257,20 @@ def manual_loss(model, data, image_temp=TEACHER_TEMP):
         if cfg.proto.cluster_loss_weight > 0:
             losses["cluster_loss"] = -cfg.proto.cluster_loss_weight * cluster
             total = total + losses["cluster_loss"]
+    # usage term: the crop-averaged softmaxed activations, averaged over the batch (no sources: one group); on the first
+    # step the window is the batch, so its gradient is the batch entropy's. the tokens are detached for it
+    usage_temp, usage_weight = cfg.proto.usage_temp, cfg.proto.usage_loss_weight
+    if usage_temp is not None:
+        acts = s_bank(s_tokens.detach(), g_grid).activations if usage_weight > 0 else s_raw.detach()
+        u = F.softmax(acts / usage_temp, dim=-1)
+        losses["diag_usage_image_entropy"] = torch.special.entr(u).sum(-1).mean().detach()
+        batch = u.view(2, BATCH, -1).mean(0).mean(0)
+        entropy = torch.special.entr(batch.detach()).sum()
+        losses |= {"diag_usage_batch_entropy": entropy, "diag_usage_window_entropy": entropy}
+        if usage_weight > 0:
+            usage = usage_weight * (batch * batch.detach().log()).sum()
+            losses["usage_loss"] = usage.detach()
+            total = total + usage
     losses |= {
         "koleo_loss": koleo,
         "coherence_loss": coherence,
@@ -298,6 +312,10 @@ def first_tokens(monkeypatch):
         {"cluster_loss_weight": 0.8, "image_standardize": True, "image_loss": "correlation"},
         # the student's global crops are matched for the cluster term alone
         {"cluster_loss_weight": 0.8, "image_loss_weight": 0, "cls_head": True},
+        # the usage diagnostics alone, then the usage term (prototype gradient only)
+        {"usage_temp": 0.05},
+        {"usage_temp": 0.05, "usage_loss_weight": 0.5},
+        {"usage_temp": 0.02, "usage_loss_weight": 2.0, "logit_scale": 3.7, "backbone_grad_scale": 0.3},
     ],
 )
 def test_forward_backward_matches_manual(proto, first_tokens):
@@ -310,11 +328,12 @@ def test_forward_backward_matches_manual(proto, first_tokens):
         {"image_standardize": True, "image_logit_scale": 2.0},
         {"image_standardize": True, "image_logit_scale": 2.0, "image_target_entropy": 1.2},
         {"projector": "image"},
+        {"projector": True},
     ],
 )
 def test_image_targets_take_head_teacher_temp(proto, first_tokens):
     # the bank's image-level targets through a projector or standardized use the head teacher temperature, its iBOT
-    # targets the bank's
+    # targets too through a patch projector, else the bank's
     cfg = make_cfg(proto=proto, dino=HEADS["dino"], ibot=HEADS["ibot"])
     check_matches_manual(cfg, head_teacher_temp=0.2)
 
@@ -339,6 +358,8 @@ HEADS = {
         ({"projector": "image", "cls_head": True, "patch_ibot_head": True, "activation_koleo_loss_weight": 0.5}, 0.1),
         # the cluster term's label: the other crop's most activated prototype
         ({"projector": "image", "cls_head": True, "patch_ibot_head": True, "cluster_loss_weight": 0.8}, 0.1),
+        # the usage term reads the activations, not the projector's outputs
+        ({"projector": True, "usage_temp": 0.05, "usage_loss_weight": 0.5}, 0),
         ({"image_loss_weight": 0, "cls_head": True, "patch_ibot_head": True}, 0.1),
         ({"bank_ibot_loss_weight": 0, "patch_ibot_head": True}, 0),
         ({"backbone_grad_scale": 0, "cls_head": True, "patch_ibot_head": True, "token_koleo_loss_weight": 0.5}, 0.1),
@@ -373,10 +394,12 @@ def check_matches_manual(cfg, head_teacher_temp=None, return_loss_dict=False):
     data = make_batch()
 
     loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP, head_teacher_temp=head_teacher_temp)
-    image_temp = TEACHER_TEMP
+    image_temp = patch_temp = TEACHER_TEMP
     if head_teacher_temp is not None and (cfg.proto.projector or cfg.proto.image_standardize):
         image_temp = head_teacher_temp
-    total, expected = manual_loss(reference, data, image_temp=image_temp)
+    if head_teacher_temp is not None and cfg.proto.projector is True:
+        patch_temp = head_teacher_temp
+    total, expected = manual_loss(reference, data, image_temp=image_temp, patch_temp=patch_temp)
     total.backward()
     assert set(expected) <= set(loss_dict)
 
@@ -571,6 +594,10 @@ def test_bank_is_last_layer_with_weight_decay():
         {"proto": {"backbone_grad_scale": -0.5}},
         {"proto": {"backbone_grad_scale": 0}},  # the backbone would train through the token KoLeo only
         {"proto": {"cluster_loss_weight": -0.8}},
+        {"proto": {"usage_loss_weight": 0.5}},  # needs usage_temp
+        {"proto": {"usage_loss_weight": -0.5, "usage_temp": 0.05}},
+        {"proto": {"usage_temp": 0}},
+        {"proto": {"usage_temp": 0.05, "usage_momentum": 1.0}},
     ],
 )
 def test_invalid_configs(overrides):
@@ -773,3 +800,81 @@ def test_cluster_loss_raises_target_similarity():
         torch.testing.assert_close(loss_dict["cluster_loss"], -loss_dict["diag_cluster_similarity"])
         opt.step()
     assert loss_dict["diag_cluster_similarity"] > first + 0.05
+
+
+def test_usage_loss_gradient_and_window():
+    # the gradient is -H(the window) / (1 - momentum)'s, per source; the window starts at a new source's first batch
+    torch.manual_seed(0)
+    momentum, temp, n_prototypes = 0.9, 0.1, 6
+    sources = torch.tensor([0, 2, 2, 0, 2])
+    estimate = torch.zeros(dinov2.train.ssl_meta_arch._MAX_USAGE_SOURCES, n_prototypes)
+    previous = torch.softmax(torch.randn(n_prototypes), -1)
+    estimate[2] = previous  # source 2 seen before, source 0 new
+    acts = torch.randn(2 * len(sources), n_prototypes, requires_grad=True)
+    loss, value, diag = dinov2.train.ssl_meta_arch._usage_loss(
+        acts, sources, estimate, temp=temp, momentum=momentum, n_crops=2
+    )
+    loss.backward()
+
+    ref_acts = acts.detach().clone().requires_grad_()
+    u = F.softmax(ref_acts / temp, -1).view(2, len(sources), -1).mean(0)
+    batches = {g: u[sources == g].mean(0) for g in (0, 2)}
+    windows = {0: batches[0], 2: momentum * previous + (1 - momentum) * batches[2]}
+    entropy = lambda p: torch.special.entr(p).sum()  # noqa: E731
+    # source 0 is new: its window is its batch, the plain batch entropy (MSN's ME-MAX)
+    target = -(entropy(windows[0]) + entropy(windows[2]) / (1 - momentum)) / 2
+    target.backward()
+    torch.testing.assert_close(acts.grad, ref_acts.grad)
+    torch.testing.assert_close(estimate[0], windows[0].detach())
+    torch.testing.assert_close(estimate[2], windows[2].detach())
+    assert not estimate[1].any() and not estimate[3:].any()
+    torch.testing.assert_close(value, loss.detach())  # one process
+    mean_entropy = lambda ps: sum(entropy(p.detach()) for p in ps) / 2  # noqa: E731
+    torch.testing.assert_close(diag["diag_usage_batch_entropy"], mean_entropy(batches.values()))
+    torch.testing.assert_close(diag["diag_usage_window_entropy"], mean_entropy(windows.values()))
+
+
+def test_usage_term_moves_prototypes_only():
+    # the usage term changes the prototypes' gradient and no backbone gradient; its estimate is a checkpointed buffer
+    grads = {}
+    for weight in (0.0, 1.0):
+        model = make_model(make_cfg(proto={"usage_temp": 0.05, "usage_loss_weight": weight}))
+        model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
+        grads[weight] = {n: p.grad.clone() for n, p in model.student.named_parameters() if p.grad is not None}
+        assert "proto_usage" in model.state_dict() and model.proto_usage[0].sum() > 0
+    for name, g in grads[0.0].items():
+        if name.startswith("backbone."):
+            torch.testing.assert_close(grads[1.0][name], g, msg=name)
+    bank = "dino_head.last_layer.prototypes"
+    assert not torch.allclose(grads[1.0][bank], grads[0.0][bank])
+
+
+def test_usage_term_per_source():
+    # sources from per-source centering group the usage; the diagnostics stay finite on a second step
+    cfg = make_cfg(
+        proto={"usage_temp": 0.05, "usage_loss_weight": 1.0}, train={"centering": "sinkhorn_knopp_per_source"}
+    )
+    model = make_model(cfg)
+    data = make_batch(sources=[1, 0, 0, 1])
+    for _ in range(2):
+        loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
+    assert all(torch.isfinite(v) for v in loss_dict.values())
+    assert model.proto_usage[:2].sum(-1).allclose(torch.ones(2)) and not model.proto_usage[2:].any()
+    assert loss_dict["diag_usage_window_entropy"] <= math.log(model.cfg.proto.n_prototypes) + 1e-5
+
+
+@pytest.mark.parametrize("stop, expected", [(None, 120), (29, 30), (119 - 30, 90)])
+def test_end_iteration(stop, expected):
+    from dinov2.train.train import end_iteration
+
+    cfg = make_cfg(train={"stop_iteration": stop}, evaluation={"eval_period_iterations": 30})
+    assert end_iteration(cfg, 120) == expected
+
+
+@pytest.mark.parametrize("stop, period", [(30, 30), (60, 30), (120, 30), (-1, 30), (29, 0)])
+def test_end_iteration_needs_a_checkpoint_before_the_end(stop, period):
+    from dinov2.train.train import end_iteration
+
+    cfg = make_cfg(train={"stop_iteration": stop}, evaluation={"eval_period_iterations": period})
+    with pytest.raises(ValueError, match="stop_iteration"):
+        end_iteration(cfg, 120)
