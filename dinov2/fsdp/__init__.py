@@ -115,6 +115,12 @@ class FSDPCheckpointer(Checkpointer):
         with FSDP.state_dict_type(self.model, StateDictType.LOCAL_STATE_DICT):
             return super().load(*args, **kwargs)
 
+    def _load_file(self, f: str) -> dict:
+        # ProtoSSL: torch >= 2.6 loads weights only by default, which rejects the numpy scalars the lr / wd schedules
+        # put in the optimizer's param groups. these are the run's own checkpoints (resume), so load them in full
+        with self.path_manager.open(f, "rb") as file:
+            return torch.load(file, map_location=torch.device("cpu"), weights_only=False)
+
     def has_checkpoint(self) -> bool:
         """
         Returns:
