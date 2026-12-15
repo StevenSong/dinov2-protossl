@@ -174,8 +174,9 @@ resuming=0
 if [[ -n ${resume_job:-} ]]; then
   resuming=1
   echo "resuming job $resume_job's run from its output dir on every node"
-  # one task per node: a copy (not links) of the earlier job's output dir, whose files train.py appends to
-  srun --ntasks-per-node=1 --kill-on-bad-exit=1 bash -c "set -euo pipefail
+  # one task per node: a copy (not links) of the earlier job's output dir, whose files train.py appends to. -n
+  # explicitly, as in slurm/job.sh: srun reads the job's SLURM_NTASKS (one task per GPU) as its -n otherwise
+  srun -N "$nodes" -n "$nodes" --ntasks-per-node=1 --kill-on-bad-exit=1 bash -c "set -euo pipefail
     src=$(printf %q "$root/staging/$resume_job/learn-prototypes")
     [[ -d \$src ]] || { echo \"\$(hostname): no \$src\" >&2; exit 1; }
     mkdir -p $(printf %q "$(dirname "$out")")
