@@ -17,7 +17,7 @@
 #
 #   experiments/protossl-mcr-screen.sh                   all arms, to 9,209
 #   experiments/protossl-mcr-screen.sh --extend <arm>... continue those arms' latest runs to 24,559 (past the bank's
-#     dip at ~11-12k and the end of the heads' teacher temperature warmup at 23,025), on the nodes they ran on
+#     dip at ~11-12k and the end of the heads' teacher temperature warmup at 23,025)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -59,15 +59,13 @@ done
 for arm in "${selected[@]}"; do
   run=pretrain/protossl-mcr-screen-$arm
   read -ra overrides <<<"${arms[$arm]}"
+  # every arm runs on these nodes, so an extension finds its screen run's rank-sharded checkpoints on their local
+  # disks (slurm/train.sh stops if a rank's is missing)
   where=(--nodelist=kg35-nvl03,kg35-nvl04) resume=() stop=$SCREEN_STOP
   if ((extend)); then
-    # the screen run's checkpoints are rank-sharded on its nodes' local disks
     version=$(readlink -f $SHARED/runs/seed$SEED/$run/learn-prototypes/latest)
-    job=${version##*-}
-    nodes=$(sacct -n -X -j "$job" -o NodeList%200 | tr -d ' ')
-    [[ -n $nodes ]] || { echo "$arm: no node list for job $job" >&2; exit 1; }
-    where=(--nodelist="$nodes") resume=(--resume-from "$version") stop=$EXTEND_STOP
-    echo "$arm: resuming $version on $nodes"
+    resume=(--resume-from "$version") stop=$EXTEND_STOP
+    echo "$arm: resuming $version"
   fi
   t=$(s -N2 --ntasks-per-node=4 --gres=gpu:4 "${where[@]}" -- slurm/train.sh $run $SEED "${resume[@]}" \
     --config-file dinov2/configs/train/vitb14_cxr.yaml train.dataset_path=$DATA student.pretrained_weights=$DINOV2 \
