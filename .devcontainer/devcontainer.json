@@ -15,6 +15,7 @@
     "source=${localEnv:HOME}/.local/share/uv/python,target=${localEnv:HOME}/.local/share/uv/python,type=bind,consistency=cached",
     "source=${localEnv:HOME}/.cache/uv,target=${localEnv:HOME}/.cache/uv,type=bind,consistency=cached",
     "source=${localEnv:HOME}/protossl-dino-run,target=${localEnv:HOME}/protossl-dino-run,type=bind,consistency=cached,readonly",
+    "source=${localEnv:HOME}/protossl-rad_dinov2-protossl_handoff,target=${localEnv:HOME}/protossl-rad_dinov2-protossl_handoff,type=bind,consistency=cached",
     "source=/shared/gpudata/songs1/protossl-dino-shared,target=/shared/gpudata/songs1/protossl-dino-shared,type=bind,consistency=cached,readonly",
     "source=/shared/gpudata/songs1/protossl-rad-shared,target=/shared/gpudata/songs1/protossl-rad-shared,type=bind,consistency=cached,readonly",
     "source=${localEnv:HOME}/.cache/protossl-rad,target=${localEnv:HOME}/.cache/protossl-rad,type=bind,consistency=cached,readonly",
