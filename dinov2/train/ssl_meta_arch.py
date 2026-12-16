@@ -149,6 +149,8 @@ def _usage_loss(activations, sources, estimate, *, temp, momentum, n_crops):
     value = (batch * mixed.clamp_min(1e-12).log()).sum(-1).mean()
     diagnostics["diag_usage_batch_entropy"] = torch.special.entr(batch.detach()).sum(-1).mean()
     diagnostics["diag_usage_window_entropy"] = torch.special.entr(mixed).sum(-1).mean()
+    # the sources the running estimate has seen so far (the same on every rank)
+    diagnostics["diag_usage_sources"] = (estimate.sum(-1) > 0).sum().float()
     # FSDP averages the ranks' gradients, and each rank's carries only its own images' share of the global term's
     world = dist.get_world_size() if dist.is_initialized() else 1
     return world * value, value.detach(), diagnostics

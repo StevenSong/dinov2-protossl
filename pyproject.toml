@@ -51,7 +51,7 @@ torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
 xformers = { index = "pytorch-cu128" }
 # pinned commit; nodes fetch it over public HTTPS. change the package there, then bump rev and `uv lock` here
-protossl-rad = { git = "https://github.com/StevenSong/protossl-rad", rev = "cd692505fd9c394733d1b754e98cd8e974d18c0b" }
+protossl-rad = { git = "https://github.com/StevenSong/protossl-rad", rev = "61201d0f543652cd08dda00427082a5e4ee36b03" }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
