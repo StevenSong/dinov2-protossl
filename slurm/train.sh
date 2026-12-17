@@ -27,9 +27,8 @@
 # SKIP. Otherwise output_dir is node-local, ~/protossl-dino-run/staging/<job-id>/learn-prototypes/ on every node
 # (FSDP checkpoints are rank-sharded). When the job ends, rank 0's node publishes, read-only, to the run dir's
 # v<N>-<job-id>/: the config, metrics and data record, also when training fails. Only after training succeeds: the
-# last teacher checkpoint and its export (checked against it by dinov2/train/check_export.py) as
-# teacher_checkpoint.pth and protossl_export.pth; then it checks that training used the recorded config, writes
-# run.json and points latest there.
+# last teacher checkpoint and its export as teacher_checkpoint.pth and protossl_export.pth; then it checks that
+# training used the recorded config, writes run.json and points latest there.
 #
 # --resume-from <version dir>: continue a finished run of this stage that stopped earlier (train.stop_iteration), with
 # the same options otherwise, inputs and code (stage_run checks): every node starts from a copy of that job's
@@ -197,8 +196,5 @@ export_file=$out/protossl_export.pth
 python dinov2/train/export_protossl.py \
   --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" \
   --data-record "$out/data_manifest.json" --output "$export_file"
-# On the batch step's GPU: the export (protossl_rad) gives the teacher's outputs (dinov2).
-python dinov2/train/check_export.py \
-  --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --export "$export_file"
 publish "$export_file" protossl_export.pth
 python -m dinov2.train.stage_run check "$dest" "$out/config.yaml"

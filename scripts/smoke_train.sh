@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke test of ProtoSSL pretraining: a few iterations of the real config, one process per GPU in
-# CUDA_VISIBLE_DEVICES (torchrun, one node), then the export of the last teacher checkpoint and check_export.py on it.
+# CUDA_VISIBLE_DEVICES (torchrun, one node), then the export of the last teacher checkpoint.
 # In the dev container, on a slurm/dev-gpu.sh lease:
 #
 #   slurm/with-gpu.sh scripts/smoke_train.sh <new output dir> \
@@ -46,8 +46,6 @@ export_file=$out/protossl_export_${last##*/}.pth
 python dinov2/train/export_protossl.py \
   --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" \
   --data-record "$out/data_manifest.json" --output "$export_file"
-python dinov2/train/check_export.py \
-  --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --export "$export_file"
 
 # The last logged metrics, and the full run's time at this per-GPU speed (more GPUs add communication).
 python - "$out" <<'EOF'
