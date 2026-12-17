@@ -47,11 +47,12 @@ done
 
 cd "$partial"
 for it in "${its[@]}"; do echo "protossl_export_training_$it.pth"; done | xargs sha256sum > sha256.txt
+[[ -n ${SLURM_JOB_ID:-} ]] && where="Slurm job $SLURM_JOB_ID" || where="run outside Slurm"
 cat > README.md <<EOF
 # Teacher checkpoint exports of $(basename "$run")
 
-Made by the dinov2-protossl session with slurm/export_checkpoints.sh at commit ${PROTOSSL_DINO_COMMIT:-?}, Slurm job
-${SLURM_JOB_ID:-?} on $(hostname), finished $(date '+%Y-%m-%d %H:%M %Z'). Only dinov2-protossl moves or deletes them.
+Made by the dinov2-protossl session with slurm/export_checkpoints.sh at commit ${PROTOSSL_DINO_COMMIT:-?}, $where
+on $(hostname), finished $(date '+%Y-%m-%d %H:%M %Z'). Only dinov2-protossl moves or deletes them.
 
 - Run: $run (job $job, commit $commit).
 - Source: $staging/eval/training_<iteration>/teacher_checkpoint.pth on $(hostname), the run's teacher checkpoints.
