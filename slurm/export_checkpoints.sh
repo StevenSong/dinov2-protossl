@@ -22,7 +22,7 @@ its=("$@")
 partial=$(dirname "$out")/.$(basename "$out").partial
 [[ ! -e $out ]] || { echo "$out exists" >&2; exit 1; }
 
-read -r commit job < <(python -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["commit"], r["slurm_job_id"])' "$run/run.json")
+read -r commit job < <(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["commit"], r["slurm_job_id"])' "$run/run.json")
 root=${PROTOSSL_DINO_RUN_ROOT:-$HOME/protossl-dino-run}
 code=$root/commits/$commit
 staging=$root/staging/$job/learn-prototypes
