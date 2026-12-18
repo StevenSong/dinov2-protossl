@@ -87,7 +87,8 @@ fi
 
 dir=$root/commits/$sha
 cd "$dir"
-export VIRTUAL_ENV=$dir/.venv PATH=$dir/.venv/bin:$PATH PROTOSSL_DINO_COMMIT=$sha
+# PROTOSSL_DINO_REPO_URL: where a job fetches an earlier commit from (stage_run compares code with it)
+export VIRTUAL_ENV=$dir/.venv PATH=$dir/.venv/bin:$PATH PROTOSSL_DINO_COMMIT=$sha PROTOSSL_DINO_REPO_URL=$url
 # Cap BLAS/OpenMP thread pools at --cpus-per-task (they default to the whole node).
 if [[ -n ${SLURM_JOB_ID:-} ]]; then
   ncpu=$SLURM_CPUS_PER_TASK

@@ -12,9 +12,19 @@
 # peak lr 7.9e-4 from base_lr 1e-3 by the square-root rule at 640, and a teacher checkpoint every 2 epochs (2,590
 # iterations, 50 in all). Stage learn-prototypes of pretrain/protossl-mcrnb at seed 0 (slurm/train.sh), skipped if its
 # latest run has the same options, inputs and code; verify_runs then checks its export. Run from a host with the Slurm
-# client, at a pushed commit.
+# client, at a pushed commit:
+#
+#   experiments/protossl-mcrnb.sh [--resume-from <version dir>]
+#
+# --resume-from continues a run of the stage that didn't finish (cancelled or failed) from its last checkpoint
+# (slurm/train.sh), on the same nodes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+resume=()
+if (($#)); then
+  [[ $# == 2 && $1 == --resume-from ]] || { echo "usage: $0 [--resume-from <version dir>]" >&2; exit 1; }
+  resume=("$@")
+fi
 
 s() { slurm/submit.sh --parsable --kill-on-invalid-dep=yes "$@"; }
 SHARED=/shared/gpudata/songs1/protossl-dino-shared
@@ -33,8 +43,9 @@ recipe=(student.drop_path_rate=0.1 student.drop_path_uniform=false
   proto.projector=true proto.cls_head=false proto.patch_ibot_head=false dino.koleo_loss_weight=0
   proto.usage_temp=0.005 proto.usage_loss_weight=1 proto.n_prototypes=2000)
 
-t=$(s -N2 --nodelist=kg35-nvl03,kg35-nvl04 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh $RUN $SEED \
-  --config-file dinov2/configs/train/vitb14_cxr.yaml train.dataset_path=$DATA student.pretrained_weights=$DINOV2 \
+t=$(s -N2 --nodelist=kg35-nvl03,kg35-nvl04 --ntasks-per-node=4 --gres=gpu:4 -- \
+  slurm/train.sh $RUN $SEED "${resume[@]}" --config-file dinov2/configs/train/vitb14_cxr.yaml \
+  train.dataset_path=$DATA student.pretrained_weights=$DINOV2 \
   "${schedule[@]}" "${recipe[@]}")
 v=$(s -d afterok:$t --cpus-per-task=16 --mem=64G -- python -m protossl_rad.tools.verify_runs \
   $SHARED/runs/seed$SEED/$RUN/learn-prototypes/latest)

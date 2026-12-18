@@ -2,6 +2,7 @@
 # options are the config train.py writes, and a stage is skipped only when options, inputs and code are all the same
 import argparse
 import json
+import subprocess
 
 import pytest
 from omegaconf import OmegaConf
@@ -29,9 +30,9 @@ def run_inputs(tmp_path):
     return opts, weights, manifest
 
 
-def begin(stage_dir, opts, world_size=4, job="1", code=CODE, resume_from=None):
+def begin(stage_dir, opts, world_size=4, job="1", code=CODE, resume_from=None, repo_url=None):
     action, version, resume_job = stage_run.begin(
-        stage_dir, CONFIG, opts, world_size, job, "commit", code, resume_from
+        stage_dir, CONFIG, opts, world_size, job, "commit", code, resume_from, repo_url
     )
     assert (resume_job is not None) == (resume_from is not None)
     return action, version
@@ -103,15 +104,16 @@ def test_cli_takes_slurm_train_sh_argument_order(tmp_path, run_inputs, monkeypat
     calls = []
     monkeypatch.setenv("SLURM_JOB_ID", "9")
     monkeypatch.setenv("PROTOSSL_DINO_COMMIT", "commit")
+    monkeypatch.setenv("PROTOSSL_DINO_REPO_URL", "https://example.org/repo")
     monkeypatch.setattr(stage_runs, "code_fingerprint", lambda repo, commit, paths: CODE)
-    monkeypatch.setattr(stage_run, "begin", lambda *a: calls.append(a) or ("run", tmp_path, a[-1] and "5"))
+    monkeypatch.setattr(stage_run, "begin", lambda *a: calls.append(a) or ("run", tmp_path, a[-2] and "5"))
     argv = ["begin", str(tmp_path / "stage"), "--world-size", "8", "--config-file", CONFIG, *opts]
     stage_run.main(argv)
-    assert calls == [(tmp_path / "stage", CONFIG, opts, 8, "9", "commit", CODE, None)]
+    assert calls == [(tmp_path / "stage", CONFIG, opts, 8, "9", "commit", CODE, None, "https://example.org/repo")]
     assert capsys.readouterr().out.split() == ["run", str(tmp_path)]
     # with --resume-from, also the job to resume from
     stage_run.main(argv[:4] + ["--resume-from", str(tmp_path / "v1-5")] + argv[4:])
-    assert calls[-1][-1] == tmp_path / "v1-5"
+    assert calls[-1][-2] == tmp_path / "v1-5"
     assert capsys.readouterr().out.split() == ["run", str(tmp_path), "5"]
     for bad in ["--no-such-flag", "not-an-override"]:
         with pytest.raises(SystemExit):
@@ -145,3 +147,83 @@ def test_resume_from_an_earlier_stop(tmp_path, run_inputs):
         with pytest.raises(ValueError):
             attempt()
         print("rejected:", name)
+
+
+def test_resume_an_unfinished_run(tmp_path, run_inputs, monkeypatch):
+    # a run that didn't finish (cancelled, failed) is continued with the same options, inputs and code (but for the
+    # records' code); its begin record becomes the input
+    opts, _, _ = run_inputs
+    stage = tmp_path / "stage"
+    killed = begin(stage, opts)[1]
+    action, version, resume_job = stage_run.begin(stage, CONFIG, opts, 4, "2", "commit", CODE, killed)
+    assert action == "run" and version.name == "v2-2" and resume_job == "1"
+    inputs = json.loads((version / ".run.json.pending").read_text())["inputs"]
+    assert inputs["resumed_from"]["path"] == str((killed / ".run.json.pending").resolve())
+    # a continuation that didn't finish either is continued in turn
+    assert stage_run.begin(stage, CONFIG, opts, 4, "3", "commit", CODE, version)[2] == "2"
+    # code that changed only in RECORD_KEEPING, between the recorded commit and this one
+    records = "dinov2/train/stage_run.py"
+    diffs = {"records": [records], "training": [records, "dinov2/train/train.py"]}
+    seen = []
+    monkeypatch.setattr(
+        stage_run, "changed_code", lambda repo, url, earlier, commit: seen.append((url, earlier)) or diffs[commit]
+    )
+    other_code = {**CODE, "dinov2": "d" * 40}
+    action, _, _ = stage_run.begin(stage, CONFIG, opts, 4, "4", "records", other_code, killed, "url")
+    assert action == "run" and seen == [("url", "commit")]
+    bad = {
+        "other code": lambda: stage_run.begin(stage, CONFIG, opts, 4, "5", "training", other_code, killed, "url"),
+        "no repo URL": lambda: stage_run.begin(stage, CONFIG, opts, 4, "6", "records", other_code, killed, None),
+        "another stop": lambda: begin(stage, opts + ["train.stop_iteration=3069"], job="7", resume_from=killed),
+        "other options": lambda: begin(stage, opts + ["optim.base_lr=1e-4"], job="8", resume_from=killed),
+        "no run": lambda: begin(stage, opts, job="9", resume_from=stage / "v99-99"),
+    }
+    for name, attempt in bad.items():
+        with pytest.raises(ValueError):
+            attempt()
+        print("rejected:", name)
+
+
+def test_changed_code_between_commits(tmp_path):
+    # a job's shallow clone of the later commit; the earlier one is fetched from the repo URL
+    def git(repo, *args):
+        done = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+        return done.stdout.strip()
+
+    origin = tmp_path / "origin"
+    git(tmp_path, "init", "-q", str(origin))
+    git(origin, "config", "user.email", "t@example.org")
+    git(origin, "config", "user.name", "t")
+    commits = []
+    for files in [{"dinov2/train/stage_run.py": "a", "dinov2/train/train.py": "a", "uv.lock": "a", "slurm/x": "a"},
+                  {"dinov2/train/stage_run.py": "b", "slurm/x": "b"}]:
+        for name, text in files.items():
+            (origin / name).parent.mkdir(parents=True, exist_ok=True)
+            (origin / name).write_text(text)
+        git(origin, "add", "-A")
+        git(origin, "commit", "-q", "-m", "c")
+        commits.append(git(origin, "rev-parse", "HEAD"))
+    clone = tmp_path / "clone"
+    git(tmp_path, "init", "-q", str(clone))
+    git(clone, "fetch", "-q", "--depth", "1", f"file://{origin}", commits[1])
+    git(clone, "-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD")  # as slurm/job.sh
+    assert stage_run.changed_code(clone, f"file://{origin}", *commits) == ["dinov2/train/stage_run.py"]
+    assert git(clone, "rev-list", "--all").split() == [commits[1]]  # the clone is left as it was
+
+
+def test_rewind_to_the_last_checkpoint(tmp_path):
+    out = tmp_path / "out"
+    (out / "eval").mkdir(parents=True)
+    for it in [49209, 51799]:
+        (out / "eval" / f"training_{it}").mkdir()
+    (out / "model_0050504.rank_0.pth").write_bytes(b"ckpt")
+    (out / "last_checkpoint.rank_0").write_text("model_0050504.rank_0.pth")
+    lines = [json.dumps({"iteration": it, "total_loss": 1.0}) + "\n" for it in [50490, 50500, 50510, 50520]]
+    (out / "training_metrics.json").write_text("".join(lines) + '{"iteration": 505')  # cut off by the kill
+    assert stage_run.rewind(out) == 50504
+    assert (out / "training_metrics.json").read_text() == "".join(lines[:2])
+    assert sorted(p.name for p in (out / "eval").iterdir()) == ["training_49209"]
+    assert stage_run.rewind(out) == 50504  # nothing past it any more
+    (out / "last_checkpoint.rank_0").write_text("model_0046619.rank_0.pth")
+    with pytest.raises(ValueError, match="names no checkpoint"):
+        stage_run.rewind(out)

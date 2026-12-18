@@ -30,9 +30,12 @@
 # last teacher checkpoint and its export as teacher_checkpoint.pth and protossl_export.pth; then it checks that
 # training used the recorded config, writes run.json and points latest there.
 #
-# --resume-from <version dir>: continue a finished run of this stage that stopped earlier (train.stop_iteration), with
-# the same options otherwise, inputs and code (stage_run checks): every node starts from a copy of that job's
-# node-local output dir, so the job must run on the same nodes (--nodelist), which hold its ranks' checkpoints.
+# --resume-from <version dir>: continue a run of this stage that stopped earlier, with the same options otherwise,
+# inputs and code (stage_run checks): one that finished at an earlier train.stop_iteration, or one that didn't finish
+# (cancelled or failed; resubmit with the same options), from its last checkpoint. Every node starts from a copy of
+# that job's node-local output dir, taken back to that checkpoint, so the job must run on the same nodes (--nodelist),
+# which hold its ranks' checkpoints; the earlier job must have ended (on whole nodes, Slurm won't start this one
+# before).
 set -euo pipefail
 
 [[ -n ${SLURM_JOB_ID:-} && -n ${PROTOSSL_DINO_COMMIT:-} ]] ||
@@ -44,7 +47,8 @@ run=$1 seed=$2
 shift 2
 resume=()
 if [[ $1 == --resume-from ]]; then
-  [[ -f ${2:-}/run.json ]] || { echo "--resume-from needs a finished run's version dir, got ${2:-}" >&2; exit 1; }
+  [[ -f ${2:-}/run.json || -f ${2:-}/.run.json.pending ]] ||
+    { echo "--resume-from needs a version dir of this stage's runs, got ${2:-}" >&2; exit 1; }
   resume=(--resume-from "$2")
   shift 2
 fi
@@ -139,7 +143,7 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 # Runs as each srun task. DINOv2 takes rank/world size from SLURM_* and uses CUDA device
 # SLURM_LOCALID among the node's visible GPUs; the task is pinned to that GPU's socket.
 train_task() {
-  local out=$1 reverse=$2 resuming=$3
+  local out=$1 reverse=$2 resume_iteration=$3
   shift 3
   local gpus idx bus first pkg cpus i
   IFS=, read -ra gpus <<<"$CUDA_VISIBLE_DEVICES"
@@ -161,17 +165,21 @@ train_task() {
     sed -E 's|.*/cpu([0-9]+)/.*|\1|' | sort -n | paste -sd,)
   echo "$(hostname) rank $SLURM_PROCID: GPU $idx ($bus), socket $pkg, CUDA_VISIBLE_DEVICES $CUDA_VISIBLE_DEVICES"
   mkdir -p "$out"
-  # train.py would silently start over without this rank's checkpoint (another node order than the resumed job's)
-  if ((resuming)) && [[ ! -f $out/last_checkpoint.rank_$SLURM_PROCID ]]; then
-    echo "$(hostname) rank $SLURM_PROCID: no checkpoint of this rank in $out to resume from" >&2
-    exit 1
+  # train.py would silently start over without this rank's checkpoint (another node order than the resumed job's), or
+  # mix iterations if it resumed from another one than rank 0's
+  if [[ -n $resume_iteration ]]; then
+    local ckpt
+    ckpt=$(printf 'model_%07d.rank_%d.pth' "$resume_iteration" "$SLURM_PROCID")
+    if [[ $(cat "$out/last_checkpoint.rank_$SLURM_PROCID" 2>/dev/null) != "$ckpt" || ! -f $out/$ckpt ]]; then
+      echo "$(hostname) rank $SLURM_PROCID: no checkpoint $ckpt as this rank's last in $out to resume from" >&2
+      exit 1
+    fi
   fi
   exec taskset -c "$cpus" python dinov2/train/train.py --output-dir "$out" "$@"
 }
 
-resuming=0
+resume_iteration=
 if [[ -n ${resume_job:-} ]]; then
-  resuming=1
   echo "resuming job $resume_job's run from its output dir on every node"
   # one task per node: a copy (not links) of the earlier job's output dir, whose files train.py appends to, without
   # that job's export (export_protossl.py won't overwrite it with this job's: 32828). -n explicitly, as in
@@ -182,10 +190,14 @@ if [[ -n ${resume_job:-} ]]; then
     mkdir -p $(printf %q "$(dirname "$out")")
     cp -a \"\$src\" $(printf %q "$out")
     rm -f $(printf %q "$out/protossl_export.pth")"
+  # rank 0's node (the batch step's): without the metrics and teacher checkpoints past the last checkpoint, which an
+  # unfinished run trained beyond
+  resume_iteration=$(python -m dinov2.train.stage_run rewind "$out" | tail -n 1)
+  echo "resuming from iteration $resume_iteration's checkpoint"
 fi
 
 srun --kill-on-bad-exit=1 --cpu-bind=none \
-  bash -c "set -euo pipefail; $(declare -f train_task); train_task $(printf '%q ' "$out" "$reverse_odd_nodes" "$resuming" "${args[@]}")"
+  bash -c "set -euo pipefail; $(declare -f train_task); train_task $(printf '%q ' "$out" "$reverse_odd_nodes" "$resume_iteration" "${args[@]}")"
 
 # The batch step runs on the first node, which holds rank 0 and so the teacher checkpoints.
 last=$(find "$out/eval" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
