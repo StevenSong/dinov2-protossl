@@ -8,8 +8,10 @@
 # - proto.enabled=false: no bank, so none of its losses, projectors, token KoLeo, usage term, coherence or separation.
 #   The other proto.* options stay v2-33744's (unused without the bank), so the config differs from v2-33744's only
 #   in what this run changes.
-# - DINOv2's DINO CLS head and iBOT patch head (shared, ibot.separate_head false), loss weights 1.0, at DINOv2's
-#   (and RAD-DINO's) defaults: 65,536 outputs each, CLS KoLeo 0.1.
+# - DINOv2's DINO CLS head and iBOT patch head (shared, ibot.separate_head false), loss weights 1.0, CLS KoLeo 0.1
+#   (DINOv2's and RAD-DINO's), 16,384 outputs each: vitb14_cxr.yaml's, the width of v2-33744's projectors. DINOv2's
+#   65,536 runs out of memory at 80 per GPU (smoke 2026-12-20: 135 GB at step 0 in the iBOT loss, whose fused xformers
+#   cross entropy is gone from xformers 0.0.30, so it takes the plain torch fallback).
 # - The heads' teacher temperature 0.04 -> 0.07 over 30 epochs: v2-33744's for its DINO-head-shaped projectors
 #   (proto.head_*teacher_temp), which this config sets through teacher.*_temp (v2-33744's 0.01 there was the bank's
 #   Sinkhorn-Knopp temperature; the plain path has only the heads').
@@ -48,8 +50,7 @@ recipe=(student.drop_path_rate=0.1 student.drop_path_uniform=false
   proto.projector=true proto.cls_head=false proto.patch_ibot_head=false
   proto.usage_temp=0.005 proto.usage_loss_weight=1 proto.n_prototypes=2000)
 # what this run changes
-objective=(proto.enabled=false dino.head_n_prototypes=65536 ibot.head_n_prototypes=65536 dino.koleo_loss_weight=0.1
-  teacher.warmup_teacher_temp=0.04 teacher.teacher_temp=0.07)
+objective=(proto.enabled=false dino.koleo_loss_weight=0.1 teacher.warmup_teacher_temp=0.04 teacher.teacher_temp=0.07)
 
 t=$(s -N2 --nodelist=kg35-nvl03,kg35-nvl04 --ntasks-per-node=4 --gres=gpu:4 -- \
   slurm/train.sh $RUN $SEED "${resume[@]}" --config-file dinov2/configs/train/vitb14_cxr.yaml \
