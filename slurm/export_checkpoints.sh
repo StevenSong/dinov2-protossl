@@ -4,16 +4,21 @@
 # that held the run's rank 0: only its staging dir, ~/protossl-dino-run/staging/<job>/learn-prototypes/eval/, has the
 # teacher checkpoints.
 #
-#   slurm/export_checkpoints.sh <stage run version dir> <output dir> <iteration>...
+#   slurm/export_checkpoints.sh [--note <text>] <stage run version dir> <output dir> <iteration>...
 #
 # The exports are made with the run's own commit (from its run.json; its env under ~/protossl-dino-run/commits/ must
 # still be on this node), so they come from the same code as the run's protossl_export.pth and carry the same meta:
 # commit and slurm_job_id are the run's, meta.checkpoint names the source checkpoint and so its iteration. All files
 # go to a hidden <output dir>.partial first; the output dir appears, read-only, only once every export and
-# sha256.txt are written.
+# sha256.txt are written. --note adds a line to the README (e.g. which job of a resumed run wrote which checkpoints).
 set -euo pipefail
 
-usage="usage: slurm/export_checkpoints.sh <stage run version dir> <output dir> <iteration>..."
+usage="usage: slurm/export_checkpoints.sh [--note <text>] <stage run version dir> <output dir> <iteration>..."
+note=
+if [[ ${1:-} == --note ]]; then
+  note=${2:?$usage}
+  shift 2
+fi
 (($# >= 3)) || { echo "$usage" >&2; exit 1; }
 run=$(realpath "$1")
 out=$2
@@ -62,6 +67,7 @@ on $(hostname), finished $(date '+%Y-%m-%d %H:%M %Z'). Only dinov2-protossl move
   in sha256.txt. The run's final checkpoint is not here: it is the run's own protossl_export.pth.
 - Iterations (${#its[@]}): ${its[*]}
 EOF
+[[ -z $note ]] || echo "- Note: $note" >> README.md
 chmod a-w ./*
 chmod a-w .
 mv "$partial" "$out"
