@@ -518,6 +518,55 @@ def test_per_source_sinkhorn_knopp(monkeypatch):
         assert not torch.allclose(targets, model.dino_loss.sinkhorn_knopp_teacher(logits, TEACHER_TEMP))
 
 
+def test_per_source_sinkhorn_knopp_without_the_bank(monkeypatch):
+    # DINOv2's own heads (proto.enabled false, e.g. the DINOv2 MCRNB control) get the same per-source targets. that
+    # path moves the batch with .cuda(): a no-op here
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+    heads = {"head_n_prototypes": 16, "head_hidden_dim": 32, "head_bottleneck_dim": 8}
+    cfg = make_cfg(proto={"enabled": False}, dino={**heads, "koleo_loss_weight": 0.1}, ibot=heads,
+                   train={"centering": "sinkhorn_knopp_per_source"})
+    torch.manual_seed(0)
+    model = SSLMetaArch(cfg)
+    model.student.backbone = StubBackbone(model.embed_dim)
+    model.teacher.backbone = StubBackbone(model.embed_dim)
+    for p in model.teacher.parameters():
+        p.requires_grad = False
+    model.need_to_synchronize_fsdp_streams = False
+    sources = [2, 0, 0, 2]
+    data = make_batch(sources=sources)
+    seen = {}
+
+    def teacher_targets(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        seen["out"] = original(*args, **kwargs)
+        return seen["out"]
+
+    original = model.teacher_targets
+    monkeypatch.setattr(model, "teacher_targets", teacher_targets)
+    loss_dict = model.forward_backward(data, teacher_temp=TEACHER_TEMP)
+    assert set(loss_dict) == {"dino_local_crops_loss", "dino_global_crops_loss", "koleo_loss", "ibot_loss"}
+    assert all(torch.isfinite(v) for v in loss_dict.values())
+
+    global_sources = torch.tensor(sources).repeat(2)
+    masked_sources = global_sources[data["mask_indices_list"] // (GLOBAL // PATCH) ** 2]
+    assert torch.equal(seen["kwargs"]["sources"], global_sources)
+    assert torch.equal(seen["kwargs"]["masked_sources"], masked_sources)
+    assert len(masked_sources.unique()) == 2
+    dino_logits, ibot_logits = seen["args"]
+    dino_targets, ibot_targets = seen["out"]
+    for logits, targets, groups in [
+        (dino_logits, dino_targets.flatten(0, 1), global_sources),
+        (ibot_logits, ibot_targets, masked_sources),
+    ]:
+        assert logits.shape[0] == groups.shape[0]
+        for g in groups.unique():
+            alone = model.dino_loss.sinkhorn_knopp_teacher(logits[groups == g], TEACHER_TEMP)
+            torch.testing.assert_close(targets[groups == g], alone)
+    # and without sources, per-source centering refuses as with the bank
+    with pytest.raises(ValueError, match="source"):
+        model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
+
+
 def test_per_source_needs_sources():
     model = make_model(make_cfg(train={"centering": "sinkhorn_knopp_per_source"}))
     with pytest.raises(ValueError, match="source"):

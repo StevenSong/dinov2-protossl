@@ -1,10 +1,12 @@
 # ProtoSSL MCR pretraining as a stage run of protossl_rad.tools.stage_runs (protossl-rad README "Stage runs"): stage
-# learn-prototypes of <dataset>/<experiment> at a seed, under PROTOSSL_DINO_SHARED_ROOT/runs/. slurm/train.sh calls
+# learn-prototypes of <dataset>/<experiment> at a seed, under PROTOSSL_DINO_SHARED_ROOT/runs/, or learn-backbone for a
+# run without the prototype bank (proto.enabled false: DINOv2's own heads, e.g. the DINOv2 MCRNB control; its export is
+# the backbone alone). slurm/train.sh calls
 #
-#   python -m dinov2.train.stage_run begin <stage dir> --world-size <N> [--resume-from <version dir>] \
-#       --config-file <yaml> [key=value ...]
+#   python -m dinov2.train.stage_run begin <runs>/seed<N>/<dataset>/<experiment> --world-size <N> \
+#       [--resume-from <version dir>] --config-file <yaml> [key=value ...]
 #
-# before training: prints "skip <latest's dir>" when latest's run.json has the same options, inputs and code, else
+# before training, in the config's stage (stage_name) under that dir: prints "skip <latest's dir>" when latest's run.json has the same options, inputs and code, else
 # makes the next version and prints "run <its dir>", or with --resume-from "run <its dir> <that run's job id>": the
 # run this one continues from that job's node-local checkpoints, either finished at an earlier train.stop_iteration
 # (its teacher checkpoint is then an input too) or unfinished, cancelled or failed (with the same train.stop_iteration;
@@ -39,7 +41,8 @@ from dinov2.data.loaders import _parse_dataset_str
 from dinov2.utils.config import apply_scaling_rules_to_cfg
 
 MODULE = "dinov2.train.train"
-STAGE = "learn-prototypes"
+# the stage of a run with the prototype bank, and of one without (proto.enabled false)
+STAGES = ("learn-prototypes", "learn-backbone")
 REPO = Path(__file__).resolve().parents[2]
 # what the pretraining computes depends on: the dinov2 package (with its configs) and the locked dependencies,
 # protossl_rad's pin among them. not slurm/, scripts/, experiments/, tests/ or docs
@@ -62,6 +65,10 @@ def resolve_config(config_file: str, opts: list[str], world_size: int):
         OmegaConf.create(dinov2_default_config), OmegaConf.load(config_file), OmegaConf.from_cli(list(opts))
     )
     return apply_scaling_rules_to_cfg(cfg, world_size=world_size)
+
+
+def stage_name(cfg) -> str:
+    return STAGES[0] if cfg.proto.enabled else STAGES[1]
 
 
 def stage_inputs(cfg) -> dict:
@@ -211,7 +218,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m dinov2.train.stage_run")
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("begin")
-    b.add_argument("stage_dir", type=Path)
+    b.add_argument("run_dir", type=Path, help="<runs>/seed<N>/<dataset>/<experiment>: the stage follows from the config")
     b.add_argument("--world-size", type=int, required=True, help="the run's process count (GPUs)")
     b.add_argument("--resume-from", type=Path, help="a version dir of this run: finished earlier, or unfinished")
     b.add_argument("--config-file", required=True)
@@ -234,9 +241,12 @@ def main(argv: list[str] | None = None) -> None:
         job_id, commit = os.environ.get("SLURM_JOB_ID"), os.environ.get("PROTOSSL_DINO_COMMIT")
         if not job_id or not commit:
             raise SystemExit("begin runs in a job of slurm/submit.sh (SLURM_JOB_ID, PROTOSSL_DINO_COMMIT)")
+        if args.run_dir.name in STAGES:
+            parser.error(f"begin takes the run dir, without the stage: {args.run_dir}")
         code = code_fingerprint(REPO, commit, CODE_PATHS)
+        stage_dir = args.run_dir / stage_name(resolve_config(args.config_file, args.opts, args.world_size))
         action, path, resume_job = begin(
-            args.stage_dir, args.config_file, args.opts, args.world_size, job_id, commit, code, args.resume_from,
+            stage_dir, args.config_file, args.opts, args.world_size, job_id, commit, code, args.resume_from,
             os.environ.get("PROTOSSL_DINO_REPO_URL"),
         )
         print(action, path, *([resume_job] if action == "run" and resume_job else []))

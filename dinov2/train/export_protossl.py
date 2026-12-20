@@ -39,33 +39,23 @@ def _normalization(cfg):
     return IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 
 
-def export_protossl(cfg, teacher_state_dict: dict[str, torch.Tensor], meta: dict | None = None) -> dict:
-    """
-    training config + a teacher state dict as saved by train.do_test -> protossl_rad.models export dict
-    """
-    # imported here so dinov2 doesn't require protossl_rad unless the prototype head is used
-    from protossl_rad.models import make_export
-
-    if not cfg.proto.enabled:
-        raise ValueError("not a ProtoSSL run (proto.enabled is false)")
+def check_vit(cfg) -> None:
     student = cfg.student
     if student.num_register_tokens or student.ffn_layer != "mlp" or student.channel_adaptive:
         raise NotImplementedError("protossl_rad's ViT has no register tokens, SwiGLU FFN or channel-adaptive input")
 
-    backbone = {k.removeprefix("backbone."): v for k, v in teacher_state_dict.items() if k.startswith("backbone.")}
-    others = sorted(
-        k
-        for k in set(teacher_state_dict) - {f"backbone.{k}" for k in backbone}
-        if not k.startswith(training_only_prefixes(cfg))
-    )
-    if others != [BANK_KEY]:
-        raise ValueError(f"expected the backbone and {BANK_KEY} in the teacher state dict, besides the backbone: {others}")
+
+def flat_backbone(cfg, backbone: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], dict]:
+    """
+    the teacher's backbone entries (without the "backbone." prefix) -> the same state dict with DINOv2's native flat
+    keys (as the released dinov2_vitb14_pretrain.pth), and the protossl_rad.models.VisionTransformer kwargs it loads in
+    """
+    check_vit(cfg)
+    student = cfg.student
     # the training layout (e.g. block_chunks), checked strictly against the run's config
     model, embed_dim = build_model_from_cfg(cfg, only_teacher=True)
     model.load_state_dict(backbone, strict=True)
     backbone = {_flat_block_key(k): v for k, v in backbone.items()}
-
-    mean, std = _normalization(cfg)
     vit = {
         "img_size": cfg.crops.global_crops_size,
         "patch_size": student.patch_size,
@@ -81,6 +71,30 @@ def export_protossl(cfg, teacher_state_dict: dict[str, torch.Tensor], meta: dict
         "interpolate_antialias": student.interpolate_antialias,
         "interpolate_offset": student.interpolate_offset,
     }
+    return backbone, vit
+
+
+def export_protossl(cfg, teacher_state_dict: dict[str, torch.Tensor], meta: dict | None = None) -> dict:
+    """
+    training config + a teacher state dict as saved by train.do_test -> protossl_rad.models export dict
+    """
+    # imported here so dinov2 doesn't require protossl_rad unless the prototype head is used
+    from protossl_rad.models import make_export
+
+    if not cfg.proto.enabled:
+        raise ValueError("not a ProtoSSL run (proto.enabled is false)")
+    check_vit(cfg)
+    backbone = {k.removeprefix("backbone."): v for k, v in teacher_state_dict.items() if k.startswith("backbone.")}
+    others = sorted(
+        k
+        for k in set(teacher_state_dict) - {f"backbone.{k}" for k in backbone}
+        if not k.startswith(training_only_prefixes(cfg))
+    )
+    if others != [BANK_KEY]:
+        raise ValueError(f"expected the backbone and {BANK_KEY} in the teacher state dict, besides the backbone: {others}")
+    backbone, vit = flat_backbone(cfg, backbone)
+
+    mean, std = _normalization(cfg)
     return make_export(
         backbone=backbone,
         prototypes=teacher_state_dict[BANK_KEY],

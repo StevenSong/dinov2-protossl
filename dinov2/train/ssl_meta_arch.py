@@ -497,6 +497,12 @@ class SSLMetaArch(nn.Module):
         n_masked_patches = mask_indices_list.shape[0]
         upperbound = images["upperbound"]
         masks_weight = images["masks_weight"].cuda(non_blocking=True)
+        # train.centering=sinkhorn_knopp_per_source: the source dataset of each global crop row (crop-major, so the same
+        # for both crops, also after the teacher's swap below) and of each masked patch (masks: one row per crop)
+        global_sources = masked_sources = None
+        if "sources" in images:
+            global_sources = images["sources"].cuda(non_blocking=True).repeat(n_global_crops)
+            masked_sources = global_sources[mask_indices_list // masks.shape[-1]]
 
         n_local_crops_loss_terms = max(n_local_crops * n_global_crops, 1)
         n_global_crops_loss_terms = (n_global_crops - 1) * n_global_crops
@@ -557,6 +563,8 @@ class SSLMetaArch(nn.Module):
                 n_masked_patches=n_masked_patches,
                 n_masked_patches_tensor=n_masked_patches_tensor,
                 teacher_temp=teacher_temp,
+                sources=global_sources,
+                masked_sources=masked_sources,
                 centering=centering,
             )
 

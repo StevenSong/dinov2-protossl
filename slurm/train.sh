@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ProtoSSL MCR pretraining with dinov2/train/train.py, one srun task per GPU of the job, as stage learn-prototypes of
 # <dataset>/<experiment> at <seed> (dinov2.train.stage_run on protossl_rad.tools.stage_runs; experiments/ submits
-# it). Run it through slurm/submit.sh:
+# it), or as stage learn-backbone for a run without the prototype bank (proto.enabled false, DINOv2's own heads). Run
+# it through slurm/submit.sh:
 #
 #   8 GPUs x 40 = the config's global batch of 320, on 2 whole nodes (both rails, see below):
 #     slurm/submit.sh -N2 --ntasks-per-node=4 --gres=gpu:4 -- slurm/train.sh pretrain/protossl-mcr 0 \
@@ -22,13 +23,15 @@
 # it with other GPU counts (see the config).
 #
 # <seed> is train.seed. The stage's run dir is
-# PROTOSSL_DINO_SHARED_ROOT/runs/seed<seed>/<dataset>/<experiment>/learn-prototypes/: if its latest run has the same
+# PROTOSSL_DINO_SHARED_ROOT/runs/seed<seed>/<dataset>/<experiment>/<stage>/: if its latest run has the same
 # options (the resolved config, the GPU count), inputs (the weights, the data manifest) and code, the job only prints
-# SKIP. Otherwise output_dir is node-local, ~/protossl-dino-run/staging/<job-id>/learn-prototypes/ on every node
+# SKIP. Otherwise output_dir is node-local, ~/protossl-dino-run/staging/<job-id>/<stage>/ on every node
 # (FSDP checkpoints are rank-sharded). When the job ends, rank 0's node publishes, read-only, to the run dir's
 # v<N>-<job-id>/: the config, metrics and data record, also when training fails. Only after training succeeds: the
-# last teacher checkpoint and its export as teacher_checkpoint.pth and protossl_export.pth; then it checks that
-# training used the recorded config, writes run.json and points latest there.
+# last teacher checkpoint (with the heads) as teacher_checkpoint.pth and its export, protossl_export.pth
+# (learn-prototypes: dinov2/train/export_protossl.py) or backbone.pth (learn-backbone: dinov2/train/export_backbone.py,
+# the teacher backbone as a plain state dict); then it checks that training used the recorded config, writes run.json
+# and points latest there.
 #
 # --resume-from <version dir>: continue a run of this stage that stopped earlier, with the same options otherwise,
 # inputs and code (stage_run checks): one that finished at an earlier train.stop_iteration, or one that didn't finish
@@ -75,16 +78,23 @@ gpus_per_node=${SLURM_GPUS_ON_NODE:-0}
   { echo "need one task per GPU: $tasks_per_node tasks, $gpus_per_node GPUs per node" >&2; exit 1; }
 ((SLURM_NTASKS <= 8)) || { echo "at most 8 GPUs per job (cluster policy)" >&2; exit 1; }
 
-res=$(python -m dinov2.train.stage_run begin "$shared/runs/seed$seed/$run/learn-prototypes" \
+# the stage (learn-prototypes or learn-backbone) follows from the config: dest is <run dir>/<stage>/<version>
+res=$(python -m dinov2.train.stage_run begin "$shared/runs/seed$seed/$run" \
   --world-size "$SLURM_NTASKS" "${resume[@]}" "${args[@]}" | tail -n 1)
 read -r action dest resume_job <<<"$res"
+stage=$(basename "$(dirname "$dest")")
 if [[ $action == skip ]]; then
-  echo "learn-prototypes: SKIP, $dest ran with these options, inputs and code"
+  echo "$stage: SKIP, $dest ran with these options, inputs and code"
   exit 0
 fi
 [[ $action == run && -d $dest ]] || { echo "unexpected stage_run begin output: $res" >&2; exit 1; }
-out=$root/staging/$SLURM_JOB_ID/learn-prototypes
-echo "learn-prototypes: publishing to $dest"
+case $stage in
+  learn-prototypes) export_name=protossl_export.pth ;;
+  learn-backbone) export_name=backbone.pth ;;
+  *) echo "unexpected stage $stage in stage_run begin output: $res" >&2; exit 1 ;;
+esac
+out=$root/staging/$SLURM_JOB_ID/$stage
+echo "$stage: publishing to $dest"
 
 publish() { # src, name: one read-only copy, visible only once complete
   cp "$1" "$dest/.$2.tmp"
@@ -185,11 +195,11 @@ if [[ -n ${resume_job:-} ]]; then
   # that job's export (export_protossl.py won't overwrite it with this job's: 32828). -n explicitly, as in
   # slurm/job.sh: srun reads the job's SLURM_NTASKS (one task per GPU) as its -n otherwise
   srun -N "$nodes" -n "$nodes" --ntasks-per-node=1 --kill-on-bad-exit=1 bash -c "set -euo pipefail
-    src=$(printf %q "$root/staging/$resume_job/learn-prototypes")
+    src=$(printf %q "$root/staging/$resume_job/$stage")
     [[ -d \$src ]] || { echo \"\$(hostname): no \$src\" >&2; exit 1; }
     mkdir -p $(printf %q "$(dirname "$out")")
     cp -a \"\$src\" $(printf %q "$out")
-    rm -f $(printf %q "$out/protossl_export.pth")"
+    rm -f $(printf %q "$out/$export_name")"
   # rank 0's node (the batch step's): without the metrics and teacher checkpoints past the last checkpoint, which an
   # unfinished run trained beyond
   resume_iteration=$(python -m dinov2.train.stage_run rewind "$out" | tail -n 1)
@@ -204,9 +214,14 @@ last=$(find "$out/eval" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
 [[ -n $last ]] || { echo "no teacher checkpoint under $out/eval" >&2; exit 1; }
 echo "last teacher checkpoint: $last"
 publish "$last/teacher_checkpoint.pth" teacher_checkpoint.pth
-export_file=$out/protossl_export.pth
-python dinov2/train/export_protossl.py \
-  --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" \
-  --data-record "$out/data_manifest.json" --output "$export_file"
-publish "$export_file" protossl_export.pth
+export_file=$out/$export_name
+if [[ $stage == learn-prototypes ]]; then
+  python dinov2/train/export_protossl.py \
+    --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" \
+    --data-record "$out/data_manifest.json" --output "$export_file"
+else
+  python dinov2/train/export_backbone.py \
+    --config-file "$out/config.yaml" --checkpoint "$last/teacher_checkpoint.pth" --output "$export_file"
+fi
+publish "$export_file" "$export_name"
 python -m dinov2.train.stage_run check "$dest" "$out/config.yaml"

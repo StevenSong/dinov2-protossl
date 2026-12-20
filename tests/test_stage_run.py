@@ -97,7 +97,7 @@ def test_needs_pretrained_weights(tmp_path, run_inputs):
 
 
 def test_cli_takes_slurm_train_sh_argument_order(tmp_path, run_inputs, monkeypatch, capsys):
-    # slurm/train.sh: begin <stage_dir> --world-size <n> --config-file <yaml> key=value ...
+    # slurm/train.sh: begin <run dir> --world-size <n> --config-file <yaml> key=value ...; the stage is the config's
     opts, _, _ = run_inputs
     import protossl_rad.tools.stage_runs as stage_runs
 
@@ -107,9 +107,10 @@ def test_cli_takes_slurm_train_sh_argument_order(tmp_path, run_inputs, monkeypat
     monkeypatch.setenv("PROTOSSL_DINO_REPO_URL", "https://example.org/repo")
     monkeypatch.setattr(stage_runs, "code_fingerprint", lambda repo, commit, paths: CODE)
     monkeypatch.setattr(stage_run, "begin", lambda *a: calls.append(a) or ("run", tmp_path, a[-2] and "5"))
-    argv = ["begin", str(tmp_path / "stage"), "--world-size", "8", "--config-file", CONFIG, *opts]
+    argv = ["begin", str(tmp_path / "run"), "--world-size", "8", "--config-file", CONFIG, *opts]
     stage_run.main(argv)
-    assert calls == [(tmp_path / "stage", CONFIG, opts, 8, "9", "commit", CODE, None, "https://example.org/repo")]
+    stage = tmp_path / "run" / "learn-prototypes"
+    assert calls == [(stage, CONFIG, opts, 8, "9", "commit", CODE, None, "https://example.org/repo")]
     assert capsys.readouterr().out.split() == ["run", str(tmp_path)]
     # with --resume-from, also the job to resume from
     stage_run.main(argv[:4] + ["--resume-from", str(tmp_path / "v1-5")] + argv[4:])
@@ -118,6 +119,13 @@ def test_cli_takes_slurm_train_sh_argument_order(tmp_path, run_inputs, monkeypat
     for bad in ["--no-such-flag", "not-an-override"]:
         with pytest.raises(SystemExit):
             stage_run.main(argv + [bad])
+    # without the bank, the stage is learn-backbone
+    stage_run.main(argv + ["proto.enabled=false"])
+    assert calls[-1][0] == tmp_path / "run" / "learn-backbone"
+    capsys.readouterr()
+    # the run dir, not a stage dir (slurm/train.sh before learn-backbone)
+    with pytest.raises(SystemExit):
+        stage_run.main(["begin", str(stage), *argv[2:]])
 
 
 def test_resume_from_an_earlier_stop(tmp_path, run_inputs):
