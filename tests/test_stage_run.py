@@ -228,8 +228,11 @@ def test_rewind_to_the_last_checkpoint(tmp_path):
     (out / "last_checkpoint.rank_0").write_text("model_0050504.rank_0.pth")
     lines = [json.dumps({"iteration": it, "total_loss": 1.0}) + "\n" for it in [50490, 50500, 50510, 50520]]
     (out / "training_metrics.json").write_text("".join(lines) + '{"iteration": 505')  # cut off by the kill
+    usage = [json.dumps({"iteration": it, "winners": 9.0}) + "\n" for it in [48599, 51299]]  # train.head_usage
+    (out / "head_usage.json").write_text("".join(usage))
     assert stage_run.rewind(out) == 50504
     assert (out / "training_metrics.json").read_text() == "".join(lines[:2])
+    assert (out / "head_usage.json").read_text() == usage[0]
     assert sorted(p.name for p in (out / "eval").iterdir()) == ["training_49209"]
     assert stage_run.rewind(out) == 50504  # nothing past it any more
     (out / "last_checkpoint.rank_0").write_text("model_0046619.rank_0.pth")

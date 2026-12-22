@@ -927,3 +927,91 @@ def test_end_iteration_needs_a_checkpoint_before_the_end(stop, period):
     cfg = make_cfg(train={"stop_iteration": stop}, evaluation={"eval_period_iterations": period})
     with pytest.raises(ValueError, match="stop_iteration"):
         end_iteration(cfg, 120)
+
+
+def test_head_usage_stats():
+    from dinov2.train.ssl_meta_arch import head_usage_stats
+
+    # 2 sources x 4 outputs: output 0 only source 0's, output 1 only source 1's, output 2 shared, output 3 never wins
+    counts = torch.tensor([[6, 0, 2, 0], [0, 3, 1, 0]])
+    stats = head_usage_stats(counts)
+    assert stats["crops"] == 12 and stats["winners"] == 3
+    p_winner = torch.tensor([6, 3, 3], dtype=torch.double) / 12
+    assert math.isclose(stats["winner_perplexity"], math.exp(-(p_winner * p_winner.log()).sum().item()))
+    assert math.isclose(stats["top_winner_share"], 0.5)
+    assert math.isclose(stats["source_accuracy"], (6 + 3 + 2) / 12)
+    assert math.isclose(stats["source_majority"], 8 / 12)
+    p = counts[:, :3].double() / 12
+    expected = (p * (p / p.sum(1, keepdim=True) / p.sum(0, keepdim=True)).log()).nan_to_num().sum()
+    h_source = -(p.sum(1) * p.sum(1).log()).sum()
+    assert math.isclose(stats["source_nmi"], (expected / h_source).item(), rel_tol=1e-9)
+    assert math.isclose(stats["source_nmi_chance"], (2 * 1 / (2 * 12 * h_source)).item())
+    assert stats["crops_0"] == 8 and stats["crops_1"] == 4 and "crops_2" not in stats
+    # winners that tell the source: accuracy 1, NMI 1; one source alone: NMI 0
+    assert math.isclose(head_usage_stats(torch.tensor([[5, 0], [0, 5]]))["source_nmi"], 1.0)
+    assert head_usage_stats(torch.tensor([[5, 2]]))["source_nmi"] == 0.0
+    with pytest.raises(ValueError, match="no crops"):
+        head_usage_stats(torch.zeros(2, 3))
+
+
+@pytest.mark.parametrize("centering", ["centering", "sinkhorn_knopp_per_source"])
+def test_head_usage_counts_teacher_winners_per_source(monkeypatch, centering):
+    # train.head_usage on DINOv2's heads (the DINOv2 MCRNB screen): each global crop's teacher argmax, by source
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+    heads = {"head_n_prototypes": 16, "head_hidden_dim": 32, "head_bottleneck_dim": 8}
+    cfg = make_cfg(proto={"enabled": False}, dino={**heads, "koleo_loss_weight": 0.1}, ibot=heads,
+                   train={"centering": centering, "head_usage": True})
+    torch.manual_seed(0)
+    model = SSLMetaArch(cfg)
+    model.student.backbone = StubBackbone(model.embed_dim)
+    model.teacher.backbone = StubBackbone(model.embed_dim)
+    for p in model.teacher.parameters():
+        p.requires_grad = False
+    model.need_to_synchronize_fsdp_streams = False
+    seen = []
+    original = model.teacher_targets
+
+    def teacher_targets(*args, **kwargs):
+        seen.append((args[0].clone(), kwargs["sources"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model, "teacher_targets", teacher_targets)
+    expected = torch.zeros(8, 16, dtype=torch.long)
+    for seed, sources in [(0, [2, 0, 0, 2]), (1, [1, 1, 0, 3])]:
+        loss_dict = model.forward_backward(make_batch(seed, sources=sources), teacher_temp=TEACHER_TEMP)
+        assert all(torch.isfinite(v) for v in loss_dict.values())
+        logits, rows = seen[-1]
+        assert logits.shape == (2 * BATCH, 16) and torch.equal(rows, torch.tensor(sources).repeat(2))
+        for row, s in zip(logits.argmax(-1), rows):
+            expected[s, row] += 1
+    assert torch.equal(model.head_usage_counts, expected)
+    from dinov2.train.ssl_meta_arch import head_usage_stats
+
+    assert model.head_usage_record() == head_usage_stats(expected)
+    assert model.head_usage_counts is None and model.head_usage_record() is None  # a fresh count
+    with pytest.raises(ValueError, match="source"):
+        model.forward_backward(make_batch(), teacher_temp=TEACHER_TEMP)
+
+
+def test_head_usage_needs_dinov2_heads():
+    with pytest.raises(ValueError, match="head_usage"):
+        SSLMetaArch(make_cfg(train={"head_usage": True}))
+
+
+def test_write_head_usage(tmp_path):
+    import json
+
+    from dinov2.train.train import write_head_usage
+
+    class Model:
+        def head_usage_record(self):
+            return {"winners": 3.0}
+
+    cfg = OmegaConf.create({"train": {"OFFICIAL_EPOCH_LENGTH": 10, "output_dir": str(tmp_path)}})
+    write_head_usage(cfg, Model(), 19, 0)  # epoch 2, all of it counted
+    write_head_usage(cfg, Model(), 29, 24)  # epoch 3, resumed within it at 24
+    lines = [json.loads(line) for line in (tmp_path / "head_usage.json").read_text().splitlines()]
+    assert lines == [
+        {"iteration": 19, "epoch": 2, "iterations": 10, "winners": 3.0},
+        {"iteration": 29, "epoch": 3, "iterations": 6, "winners": 3.0},
+    ]

@@ -191,6 +191,25 @@ def record_data(cfg, dataset):
     logger.info(f"data: {record}")
 
 
+def write_head_usage(cfg, model, iteration, start_iter):
+    # train.head_usage: the epoch that ends at iteration, appended to head_usage.json (one JSON object per line, as
+    # training_metrics.json, so stage_run's rewind cuts both). iterations: those counted, fewer than the epoch's after
+    # a resume within it
+    stats = model.head_usage_record()
+    epoch_length = cfg.train.OFFICIAL_EPOCH_LENGTH
+    if stats is None or not distributed.is_main_process():
+        return
+    record = {
+        "iteration": iteration,
+        "epoch": (iteration + 1) // epoch_length,
+        "iterations": iteration + 1 - max(start_iter, iteration + 1 - epoch_length),
+        **stats,
+    }
+    with open(os.path.join(cfg.train.output_dir, "head_usage.json"), "a") as f:
+        f.write(json.dumps(record) + "\n")
+    logger.info(f"head usage: {record}")
+
+
 def end_iteration(cfg, max_iter):
     # the number of iterations a run trains (train.stop_iteration + 1, else the schedule's max_iter)
     stop = cfg.train.stop_iteration
@@ -275,8 +294,9 @@ def do_train(cfg, model, resume=False):
             local_crops_size=cfg.crops.local_crops_size,
         )
 
-    # ProtoSSL: per-source centering needs each sample's source dataset, the dataset's target (CXRPretrain only)
-    per_source = cfg.train.centering == "sinkhorn_knopp_per_source"
+    # ProtoSSL: per-source centering and train.head_usage need each sample's source dataset, the dataset's target
+    # (CXRPretrain only)
+    per_source = cfg.train.centering == "sinkhorn_knopp_per_source" or cfg.train.head_usage
     collate_fn = partial(
         collate_data_and_cast,
         mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
@@ -390,12 +410,19 @@ def do_train(cfg, model, resume=False):
         metric_logger.update(current_batch_size=current_batch_size)
         metric_logger.update(total_loss=losses_reduced, **loss_dict_reduced)
 
+        if cfg.train.head_usage and (iteration + 1) % OFFICIAL_EPOCH_LENGTH == 0:
+            write_head_usage(cfg, model, iteration, start_iter)
+
         # checkpointing and testing
 
         if cfg.evaluation.eval_period_iterations > 0 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0:
             do_test(cfg, model, f"training_{iteration}")
             torch.cuda.synchronize()
         periodic_checkpointer.step(iteration)
+        # train.stop_iteration off the periodic checkpoints (every 3 epochs): a full checkpoint there too, so the run
+        # resumes into its full schedule from where it stopped, not from the periodic one before
+        if iteration + 1 == end_iter < max_iter and (iteration + 1) % periodic_checkpointer.period:
+            checkpointer.save(f"model_{iteration:07d}", iteration=iteration)
 
         iteration = iteration + 1
     metric_logger.synchronize_between_processes()

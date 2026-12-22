@@ -27,8 +27,9 @@
 # options (the resolved config, the GPU count), inputs (the weights, the data manifest) and code, the job only prints
 # SKIP. Otherwise output_dir is node-local, ~/protossl-dino-run/staging/<job-id>/<stage>/ on every node
 # (FSDP checkpoints are rank-sharded). When the job ends, rank 0's node publishes, read-only, to the run dir's
-# v<N>-<job-id>/: the config, metrics and data record, also when training fails. Only after training succeeds: the
-# last teacher checkpoint (with the heads) as teacher_checkpoint.pth and its export, protossl_export.pth
+# v<N>-<job-id>/: the config, metrics (with train.head_usage, also head_usage.json) and data record, also when
+# training fails. Only after training succeeds: the last teacher checkpoint (with the heads) as teacher_checkpoint.pth
+# and its export, protossl_export.pth
 # (learn-prototypes: dinov2/train/export_protossl.py) or backbone.pth (learn-backbone: dinov2/train/export_backbone.py,
 # the teacher backbone as a plain state dict); then it checks that training used the recorded config, writes run.json
 # and points latest there.
@@ -106,7 +107,7 @@ publish() { # src, name: one read-only copy, visible only once complete
 # finished: run.json, and latest points at it.
 publish_run() {
   local rc=$? f
-  for f in config.yaml training_metrics.json data_manifest.json; do
+  for f in config.yaml training_metrics.json head_usage.json data_manifest.json; do
     if [[ -f $out/$f ]]; then publish "$out/$f" "$f" || rc=1; fi
   done
   if ((rc == 0)); then python -m protossl_rad.tools.stage_runs finish "$dest" || rc=$?; fi

@@ -119,6 +119,43 @@ def _scale_grad(x, scale):
 _MAX_USAGE_SOURCES = 8
 
 
+def head_usage_stats(counts):
+    """
+    train.head_usage: how many of the DINO head's outputs win and how much the winner gives away the source, from
+    counts (sources, outputs): the global crops of each source whose teacher logits peak at each output. A dict of
+    floats: crops; winners, the outputs that won any crop; winner_perplexity, exp of the winners' entropy (the
+    number of equally used outputs with the same spread); top_winner_share, the busiest output's share of the crops;
+    source_accuracy, the share of crops whose source is its winner's majority source, next to source_majority, the
+    largest source's share (what a winner that tells nothing scores); source_nmi, I(winner; source) / H(source), next
+    to source_nmi_chance, the Miller-Madow bias of that plug-in estimate, (winners - 1)(sources - 1) / (2 crops H),
+    what independent winner and source score on average; and crops_<s> per source s
+    """
+    counts = counts.double()
+    n = counts.sum()
+    if n == 0:
+        raise ValueError("head_usage_stats: no crops counted")
+    p = counts / n
+    p_source, p_winner = p.sum(1), p.sum(0)
+    entropy_source = torch.special.entr(p_source).sum()
+    entropy_winner = torch.special.entr(p_winner).sum()
+    mutual = entropy_source + entropy_winner - torch.special.entr(p).sum()
+    winners, sources = int((p_winner > 0).sum()), int((p_source > 0).sum())
+    stats = {
+        "crops": n.item(),
+        "winners": float(winners),
+        "winner_perplexity": entropy_winner.exp().item(),
+        "top_winner_share": p_winner.max().item(),
+        "source_accuracy": p.max(0).values.sum().item(),
+        "source_majority": p_source.max().item(),
+        "source_nmi": (mutual / entropy_source).item() if entropy_source > 0 else 0.0,
+        "source_nmi_chance": (
+            ((winners - 1) * (sources - 1) / (2 * n * entropy_source)).item() if entropy_source > 0 else 0.0
+        ),
+    }
+    stats.update({f"crops_{s}": counts[s].sum().item() for s in range(counts.shape[0]) if counts[s].sum() > 0})
+    return stats
+
+
 def _usage_loss(activations, sources, estimate, *, temp, momentum, n_crops):
     """
     the bank usage term (proto.usage_*). activations (n_crops * B, P) crop-major, of this rank's images; sources (B,)
@@ -201,6 +238,12 @@ class SSLMetaArch(nn.Module):
         self.do_koleo = cfg.dino.koleo_loss_weight > 0
         self.do_ibot = cfg.ibot.loss_weight > 0
         self.ibot_separate_head = cfg.ibot.separate_head
+
+        # train.head_usage: this epoch's head winners per source (head_usage_record), counted on this rank
+        self.head_usage = cfg.train.head_usage
+        self.head_usage_counts = None
+        if self.head_usage and (self.do_proto or not self.do_dino):
+            raise ValueError("train.head_usage counts DINOv2's DINO head: needs proto.enabled false and the DINO loss")
 
         if self.do_proto:
             # the prototype bank replaces both MLP heads, its own KoLeo replaces the CLS one
@@ -480,6 +523,33 @@ class SSLMetaArch(nn.Module):
 
         return teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered
 
+    @torch.no_grad()
+    def count_head_usage(self, logits, sources):
+        # train.head_usage: each global crop's winner, the argmax of its teacher logits (before centering, as the
+        # trained head assigns), by its source. logits (rows, outputs), sources (rows,)
+        if sources is None:
+            raise ValueError("train.head_usage needs the source of every sample")
+        if sources.max() >= _MAX_USAGE_SOURCES:
+            raise ValueError(f"train.head_usage takes at most {_MAX_USAGE_SOURCES} sources")
+        if self.head_usage_counts is None:
+            self.head_usage_counts = torch.zeros(
+                _MAX_USAGE_SOURCES, logits.shape[-1], dtype=torch.long, device=logits.device
+            )
+        self.head_usage_counts.index_put_(
+            (sources, logits.argmax(-1)), torch.ones_like(sources), accumulate=True
+        )
+
+    def head_usage_record(self):
+        # train.head_usage: head_usage_stats of the crops counted since the last record, over every rank (all ranks
+        # call it), then a fresh count. None when nothing was counted on any rank
+        counts = self.head_usage_counts
+        if counts is None:
+            counts = torch.zeros(_MAX_USAGE_SOURCES, self.dino_out_dim, dtype=torch.long,
+                                 device=next(self.teacher.parameters()).device)
+        _all_reduce(counts)
+        self.head_usage_counts = None
+        return head_usage_stats(counts) if counts.sum() > 0 else None
+
     def forward_backward(self, images, teacher_temp, head_teacher_temp=None, centering=None):
         if self.do_proto:
             return self.forward_backward_proto(images, teacher_temp, head_teacher_temp, centering=centering)
@@ -555,6 +625,9 @@ class SSLMetaArch(nn.Module):
             else:
                 teacher_cls_tokens_after_head = self.teacher.dino_head(teacher_cls_tokens)
                 masked_teacher_patch_tokens_after_head = None
+
+            if self.head_usage:
+                self.count_head_usage(teacher_cls_tokens_after_head, global_sources)
 
             return self.teacher_targets(
                 teacher_cls_tokens_after_head,

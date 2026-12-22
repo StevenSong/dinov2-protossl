@@ -184,6 +184,10 @@ train:
   # of the full one (and can resume into it). a teacher checkpoint iteration (evaluation.eval_period_iterations), so
   # slurm/train.sh exports it. null = the schedule's end
   stop_iteration: null
+  # plain DINOv2 heads (proto.enabled false), CXRPretrain only: at the end of every epoch, one line in head_usage.json
+  # of how many DINO head outputs won (teacher argmax) the epoch's global crops and how much the winner gives away the
+  # source (ssl_meta_arch.head_usage_stats)
+  head_usage: false
   cell_augmentation: false
   cxr_augmentation: false
 student:

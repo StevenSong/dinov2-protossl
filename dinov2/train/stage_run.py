@@ -179,6 +179,25 @@ def check(version: Path, config_yaml: str) -> None:
         raise ValueError(f"{config_yaml} isn't the config {version} recorded")
 
 
+def _drop_lines_after(metrics: Path, iteration: int) -> None:
+    # a file of JSON lines with an "iteration" key, without the lines past iteration
+    lines = metrics.read_text().splitlines(keepends=True)
+    kept = []
+    for n, line in enumerate(lines):
+        try:
+            logged = json.loads(line)["iteration"]
+        except json.JSONDecodeError:
+            if n < len(lines) - 1:
+                raise
+            break  # the last line, cut off when the job was killed
+        if logged <= iteration:
+            kept.append(line)
+    if len(kept) < len(lines):
+        tmp = metrics.with_name(f".{metrics.name}.tmp")
+        tmp.write_text("".join(kept))
+        os.replace(tmp, metrics)
+
+
 def rewind(output_dir: Path) -> int:
     """
     a resumed job's copy of the earlier job's output dir, back to rank 0's last checkpoint, where train.py continues:
@@ -190,23 +209,9 @@ def rewind(output_dir: Path) -> int:
     if m is None or not (output_dir / name).is_file():
         raise ValueError(f"{output_dir}/last_checkpoint.rank_0 names no checkpoint there: {name}")
     iteration = int(m.group(1))
-    metrics = output_dir / "training_metrics.json"
-    if metrics.is_file():
-        lines = metrics.read_text().splitlines(keepends=True)
-        kept = []
-        for n, line in enumerate(lines):
-            try:
-                logged = json.loads(line)["iteration"]
-            except json.JSONDecodeError:
-                if n < len(lines) - 1:
-                    raise
-                break  # the last line, cut off when the job was killed
-            if logged <= iteration:
-                kept.append(line)
-        if len(kept) < len(lines):
-            tmp = metrics.with_name(f".{metrics.name}.tmp")
-            tmp.write_text("".join(kept))
-            os.replace(tmp, metrics)
+    for metrics in (output_dir / "training_metrics.json", output_dir / "head_usage.json"):
+        if metrics.is_file():
+            _drop_lines_after(metrics, iteration)
     for d in (output_dir / "eval").glob("training_*"):
         if int(d.name.removeprefix("training_")) > iteration:
             shutil.rmtree(d)
