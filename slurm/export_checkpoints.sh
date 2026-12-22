@@ -4,23 +4,31 @@
 # the node that held the run's rank 0: only its staging dir, ~/protossl-dino-run/staging/<job>/<stage>/eval/, has the
 # teacher checkpoints.
 #
-#   slurm/export_checkpoints.sh [--note <text>] <stage run version dir> <output dir> <iteration>...
+#   slurm/export_checkpoints.sh [--note <text>] [--heads] <stage run version dir> <output dir> <iteration>...
 #
 # The exports are made with the run's own commit (from its run.json; its env under ~/protossl-dino-run/commits/ must
 # still be on this node), so they come from the same code as the run's own export. learn-prototypes:
 # protossl_export_training_<iteration>.pth with the same meta as its protossl_export.pth (commit and slurm_job_id are
 # the run's, meta.checkpoint names the source checkpoint and so its iteration); learn-backbone:
-# backbone_training_<iteration>.pth, plain state dicts as its backbone.pth. All files
-# go to a hidden <output dir>.partial first; the output dir appears, read-only, only once every export and
-# sha256.txt are written. --note adds a line to the README (e.g. which job of a resumed run wrote which checkpoints).
+# backbone_training_<iteration>.pth, plain state dicts as its backbone.pth; with --heads (learn-backbone only) also
+# dino_head_training_<iteration>.pth, the teacher's DINO head (dinov2.train.export_head, run with this job's commit: the
+# tensors are copied as they are, so the code version doesn't change them). All files go to a hidden
+# <output dir>.partial first; the output dir appears, read-only, only once every export and sha256.txt are written.
+# --note adds a line to the README (e.g. which job of a resumed run wrote which checkpoints).
 set -euo pipefail
 
-usage="usage: slurm/export_checkpoints.sh [--note <text>] <stage run version dir> <output dir> <iteration>..."
-note=
+usage="usage: slurm/export_checkpoints.sh [--note <text>] [--heads] <stage run version dir> <output dir> <iteration>..."
+note= heads=
 if [[ ${1:-} == --note ]]; then
   note=${2:?$usage}
   shift 2
 fi
+if [[ ${1:-} == --heads ]]; then
+  heads=1
+  shift
+fi
+# this job's checkout (slurm/job.sh's commit dir), for the head export
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 (($# >= 3)) || { echo "$usage" >&2; exit 1; }
 run=$(realpath "$1")
 out=$2
@@ -44,6 +52,8 @@ case $stage in
   run's backbone.pth" ;;
   *) echo "$run is no learn-prototypes or learn-backbone run" >&2; exit 1 ;;
 esac
+[[ -z $heads || $stage == learn-backbone ]] ||
+  { echo "--heads: only learn-backbone runs have DINOv2's heads" >&2; exit 1; }
 staging=$root/staging/$job/$stage
 [[ -x $code/.venv/bin/python ]] || { echo "no env for the run's commit at $code on $(hostname)" >&2; exit 1; }
 for it in "${its[@]}"; do
@@ -67,9 +77,24 @@ for it in "${its[@]}"; do
     "${args[@]}" --output "$file.tmp")
   mv "$file.tmp" "$file"
 done
+files=()
+for it in "${its[@]}"; do files+=("${prefix}_$it.pth"); done
+if [[ -n $heads ]]; then
+  for it in "${its[@]}"; do
+    file=$partial/dino_head_training_$it.pth
+    files+=("$(basename "$file")")
+    [[ -f $file ]] && continue
+    rm -f "$file.tmp"
+    echo "== DINO head, iteration $it ($(date +%H:%M:%S))"
+    (cd "$here" && PYTHONPATH=$here "$here/.venv/bin/python" -m dinov2.train.export_head \
+      --config-file "$staging/config.yaml" --checkpoint "$staging/eval/training_$it/teacher_checkpoint.pth" \
+      --output "$file.tmp")
+    mv "$file.tmp" "$file"
+  done
+fi
 
 cd "$partial"
-for it in "${its[@]}"; do echo "${prefix}_$it.pth"; done | xargs sha256sum > sha256.txt
+sha256sum "${files[@]}" > sha256.txt
 [[ -n ${SLURM_JOB_ID:-} ]] && where="Slurm job $SLURM_JOB_ID" || where="run outside Slurm"
 cat > README.md <<EOF
 # Teacher checkpoint exports of $(basename "$run")
@@ -83,6 +108,12 @@ on $(hostname), finished $(date '+%Y-%m-%d %H:%M %Z'). Only dinov2-protossl move
 - Files: ${prefix}_<iteration>.pth ($format), sha256 in sha256.txt. The run's final checkpoint is not here: it is the
   run's own $final.
 - Iterations (${#its[@]}): ${its[*]}
+EOF
+[[ -z $heads ]] || cat >> README.md <<EOF
+- DINO heads: dino_head_training_<iteration>.pth, {"teacher": the teacher's dino_head.* tensors}, i.e. the teacher
+  checkpoint without the backbone, under its own key names (mlp.{0,2,4}.{weight,bias}, last_layer.weight_g and
+  last_layer.weight_v), copied unchanged by dinov2.train.export_head at commit ${PROTOSSL_DINO_COMMIT:-?}. The iBOT
+  loss shares this head (ibot.separate_head false). The run's final head is in its teacher_checkpoint.pth.
 EOF
 [[ -z $note ]] || echo "- Note: $note" >> README.md
 chmod a-w ./*
