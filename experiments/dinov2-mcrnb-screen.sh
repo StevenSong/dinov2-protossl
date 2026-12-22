@@ -20,7 +20,12 @@
 # same pairs once those succeed. An arm's checkpoints stay on its nodes' local disks, so its resume (slurm/train.sh
 # --resume-from) must run there: the pair is fixed per arm. Each is stage learn-backbone of
 # pretrain/dinov2-mcrnb-screen-<arm> at seed 0 (slurm/train.sh), skipped if its latest run has the same options,
-# inputs and code. Run from a host with the Slurm client, at a pushed commit:
+# inputs and code.
+#
+# First, on each node of the arms' pairs, a CPU job checks that node's image cache of mcrnb-frontal-v1
+# (protossl_rad.tools.check_cxr_cache: complete, no partial files, a sample equal to a fresh preprocess) and that its
+# digests equal nvl03's (checked 2026-12-22 from the dev container: BRAX had never trained on nvl01 / nvl02). An arm
+# starts only once both of its nodes pass. Run from a host with the Slurm client, at a pushed commit:
 #
 #   experiments/dinov2-mcrnb-screen.sh [<arm>...]                    all arms (or these), in their waves
 #   experiments/dinov2-mcrnb-screen.sh <arm> --resume-from <version>  continue an unfinished run of the arm
@@ -44,6 +49,31 @@ recipe=(student.drop_path_rate=0.1 student.drop_path_uniform=false
   proto.usage_temp=0.005 proto.usage_loss_weight=1 proto.n_prototypes=2000)
 objective=(proto.enabled=false dino.koleo_loss_weight=0.1 teacher.warmup_teacher_temp=0.04 teacher.teacher_temp=0.07)
 logging=(train.head_usage=true)
+
+# nvl03's cache of mcrnb-frontal-v1 (check_cxr_cache all OK, 2026-12-22): digests of the manifest's cached images'
+# paths and sizes
+CACHE_DIGESTS="brax=472385b12a9b686281fbdc7319cd2f2a chestx-ray14=971fdece3e42576aa3ff0f65ede97668
+chexpertplus=4a03759154e5e9d6dd7608a36d7530b8 mimic-cxr=79670800604b547ee2618750b21131e0
+rexgradient=d828531925eae4bbafe847d5844ce58e"
+cache_args=(--data-manifest $FRONTAL --dataset mimic-cxr /opt/gpudata/cxr/mimic-cxr
+  --dataset chexpertplus /opt/gpudata/cxr/chexpertplus --dataset rexgradient /opt/gpudata/cxr/rexgradient
+  --dataset chestx-ray14 /opt/gpudata/cxr/chestx-ray14 --dataset brax /opt/gpudata/cxr/brax --num-workers 16)
+# the check job (sent with declare -f): the check, which fails on an incomplete or stale cache, then its digests
+# against the expected ones ($1); its stdout has a "<dataset> (<root>)" and a "  digest <md5>" line per dataset
+check_cache() {
+  set -euo pipefail
+  local expected out got
+  expected=$(tr -s ' \n' '\n' <<<"$1" | sort)
+  shift
+  out=$(python -m protossl_rad.tools.check_cxr_cache "$@" | tee /dev/stderr)
+  got=$(sed -nE 's/^([a-z0-9-]+) \(\/.*\)$/\1/p; s/^  digest ([0-9a-f]+)$/\1/p' <<<"$out" | paste -d= - - | sort)
+  if [[ $got != "$expected" ]]; then
+    echo "$(hostname): cache digests differ from nvl03's" >&2
+    diff <(echo "$expected") <(echo "$got") >&2 || true
+    return 1
+  fi
+  echo "$(hostname): cache digests equal nvl03's"
+}
 
 declare -A change=(
   [base]=""
@@ -72,15 +102,27 @@ for arm in "${selected[@]}"; do
   [[ -v change[$arm] ]] || { echo "no arm $arm (base, centering, momentum, lr)" >&2; exit 1; }
 done
 
+declare -A check=()
+for arm in "${selected[@]}"; do
+  for node in ${nodes[$arm]//,/ }; do
+    [[ -v check[$node] ]] && continue
+    check[$node]=$(s --nodelist=$node --cpus-per-task=32 --mem=64G -- \
+      bash -c "$(declare -f check_cache); check_cache \"\$@\"" check-cache "$CACHE_DIGESTS" "${cache_args[@]}")
+    echo "$node: cache check ${check[$node]}"
+  done
+done
+
 declare -A job=()
 for arm in base centering momentum lr; do
   [[ " ${selected[*]} " == *" $arm "* ]] || continue
   read -ra overrides <<<"${change[$arm]}"
-  dep=()
-  if [[ -v after[$arm] && -v job[${after[$arm]}] ]]; then dep=(-d "afterok:${job[${after[$arm]}]}"); fi
+  waits=()
+  for node in ${nodes[$arm]//,/ }; do waits+=("${check[$node]}"); done
+  if [[ -v after[$arm] && -v job[${after[$arm]}] ]]; then waits+=("${job[${after[$arm]}]}"); fi
+  dep=(-d "afterok:$(IFS=:; echo "${waits[*]}")")
   job[$arm]=$(s -N2 --nodelist=${nodes[$arm]} --ntasks-per-node=4 --gres=gpu:4 "${dep[@]}" -- \
     slurm/train.sh pretrain/dinov2-mcrnb-screen-$arm $SEED "${resume[@]}" \
     --config-file dinov2/configs/train/vitb14_cxr.yaml train.dataset_path=$DATA student.pretrained_weights=$DINOV2 \
     "${schedule[@]}" "${recipe[@]}" "${objective[@]}" "${logging[@]}" "${overrides[@]}")
-  echo "$arm: learn-backbone ${job[$arm]} on ${nodes[$arm]}${dep:+ after ${dep[1]}}"
+  echo "$arm: learn-backbone ${job[$arm]} on ${nodes[$arm]} after ${dep[1]}"
 done
