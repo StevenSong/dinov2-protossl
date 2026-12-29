@@ -737,6 +737,34 @@ def test_backbone_lr_schedule():
         assert g["lr"] == expected * g["lr_multiplier"]
 
 
+def test_schedules_of_fractional_epochs():
+    from omegaconf import OmegaConf
+
+    from dinov2.configs import dinov2_default_config
+    from dinov2.train.train import build_schedulers
+
+    def schedules(epochs, warmup, temp_warmup, freeze):
+        overrides = {
+            "train": {"OFFICIAL_EPOCH_LENGTH": 973},
+            "optim": {
+                "epochs": epochs, "warmup_epochs": warmup, "freeze_last_layer_epochs": freeze, "lr": 1.0, "min_lr": 0.0
+            },
+            "teacher": {"warmup_teacher_temp_epochs": temp_warmup, "momentum_teacher": 0.992},
+            "proto": {"head_warmup_teacher_temp": 0.04, "head_teacher_temp": 0.07},
+        }
+        return build_schedulers(OmegaConf.merge(OmegaConf.create(dinov2_default_config), overrides))
+
+    # 5% lr warmup, 30% head temperature warmup, 1% last-layer freeze: 486.5, 2,919 and 97.3 iterations of 9,730
+    lr, wd, momentum, _, head_temp, last_layer_lr, backbone_lr = schedules(10, 0.5, 3, 0.1)
+    assert len(lr.schedule) == len(wd.schedule) == len(momentum.schedule) == 9730
+    assert lr[485] == lr[486] == 1.0 and lr[484] < 1.0 and backbone_lr is lr
+    assert last_layer_lr[96] == 0 and last_layer_lr[97] == lr[97] > 0
+    assert head_temp[0] == 0.04 and head_temp[2917] < 0.07 and head_temp[2918] == head_temp[9729] == 0.07
+    # whole epochs as before
+    lr, *_, last_layer_lr, _ = schedules(100, 5, 30, 1)
+    assert lr[4864] == 1.0 and lr[4863] < 1.0 and last_layer_lr[972] == 0 and last_layer_lr[973] == lr[973]
+
+
 def test_temperature_for_entropy():
     logits = 3 * torch.randn(10, 50)
     for target in (0.5, 2.0, 3.5):

@@ -68,29 +68,32 @@ def build_optimizer(cfg, params_groups):
 
 
 def build_schedulers(cfg):
-    OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
+    def iterations(epochs):
+        # to whole iterations: a short schedule's warmups and freezes can be fractions of an epoch
+        return round(epochs * cfg.train.OFFICIAL_EPOCH_LENGTH)
+
     lr = dict(
         base_value=cfg.optim["lr"],
         final_value=cfg.optim["min_lr"],
-        total_iters=cfg.optim["epochs"] * OFFICIAL_EPOCH_LENGTH,
-        warmup_iters=cfg.optim["warmup_epochs"] * OFFICIAL_EPOCH_LENGTH,
+        total_iters=iterations(cfg.optim["epochs"]),
+        warmup_iters=iterations(cfg.optim["warmup_epochs"]),
         start_warmup_value=0,
     )
     wd = dict(
         base_value=cfg.optim["weight_decay"],
         final_value=cfg.optim["weight_decay_end"],
-        total_iters=cfg.optim["epochs"] * OFFICIAL_EPOCH_LENGTH,
+        total_iters=iterations(cfg.optim["epochs"]),
     )
     momentum = dict(
         base_value=cfg.teacher["momentum_teacher"],
         final_value=cfg.teacher["final_momentum_teacher"],
-        total_iters=cfg.optim["epochs"] * OFFICIAL_EPOCH_LENGTH,
+        total_iters=iterations(cfg.optim["epochs"]),
     )
     teacher_temp = dict(
         base_value=cfg.teacher["teacher_temp"],
         final_value=cfg.teacher["teacher_temp"],
-        total_iters=cfg.teacher["warmup_teacher_temp_epochs"] * OFFICIAL_EPOCH_LENGTH,
-        warmup_iters=cfg.teacher["warmup_teacher_temp_epochs"] * OFFICIAL_EPOCH_LENGTH,
+        total_iters=iterations(cfg.teacher["warmup_teacher_temp_epochs"]),
+        warmup_iters=iterations(cfg.teacher["warmup_teacher_temp_epochs"]),
         start_warmup_value=cfg.teacher["warmup_teacher_temp"],
     )
 
@@ -110,13 +113,12 @@ def build_schedulers(cfg):
     head_teacher_temp_schedule = CosineScheduler(**teacher_temp)
     last_layer_lr_schedule = CosineScheduler(**lr)
 
-    last_layer_lr_schedule.schedule[
-        : cfg.optim["freeze_last_layer_epochs"] * OFFICIAL_EPOCH_LENGTH
-    ] = 0  # mimicking the original schedules
+    # mimicking the original schedules
+    last_layer_lr_schedule.schedule[: iterations(cfg.optim["freeze_last_layer_epochs"])] = 0
     backbone_lr_schedule = backbone_lr_schedule_from(
         lr_schedule,
-        frozen_iters=cfg.optim["freeze_backbone_epochs"] * OFFICIAL_EPOCH_LENGTH,
-        warmup_iters=cfg.optim["warmup_epochs"] * OFFICIAL_EPOCH_LENGTH,
+        frozen_iters=iterations(cfg.optim["freeze_backbone_epochs"]),
+        warmup_iters=iterations(cfg.optim["warmup_epochs"]),
     )
 
     logger.info("Schedulers ready.")
