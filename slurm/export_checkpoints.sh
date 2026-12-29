@@ -95,6 +95,14 @@ fi
 
 cd "$partial"
 sha256sum "${files[@]}" > sha256.txt
+# the last teacher checkpoint is the run's final one (train.py saves it at the end)
+last=$(ls -v "$staging/eval" | sed -n 's/^training_\([0-9]*\)$/\1/p' | tail -1)
+if [[ " ${its[*]} " == *" $last "* ]]; then
+  final_note="Iteration $last is the run's final checkpoint, also published as its own $final"
+else
+  final_note="The run's final checkpoint is not here: it is the
+  run's own $final"
+fi
 [[ -n ${SLURM_JOB_ID:-} ]] && where="Slurm job $SLURM_JOB_ID" || where="run outside Slurm"
 cat > README.md <<EOF
 # Teacher checkpoint exports of $(basename "$run")
@@ -105,8 +113,7 @@ on $(hostname), finished $(date '+%Y-%m-%d %H:%M %Z'). Only dinov2-protossl move
 - Run: $run (job $job, commit $commit).
 - Source: $staging/eval/training_<iteration>/teacher_checkpoint.pth on $(hostname), the run's teacher checkpoints.
 - Code: the run's own commit $commit and its env, so the same export code as the run's $final.
-- Files: ${prefix}_<iteration>.pth ($format), sha256 in sha256.txt. The run's final checkpoint is not here: it is the
-  run's own $final.
+- Files: ${prefix}_<iteration>.pth ($format), sha256 in sha256.txt. $final_note.
 - Iterations (${#its[@]}): ${its[*]}
 EOF
 [[ -z $heads ]] || cat >> README.md <<EOF
