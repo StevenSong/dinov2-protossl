@@ -127,6 +127,12 @@ def test_export_roundtrip(tmp_path, crop, pos_embed):
         main(get_args_parser().parse_args(args))
 
 
+def test_export_of_a_config_without_pos_embed_img_size():
+    cfg = make_cfg()
+    del cfg.student.pos_embed_img_size
+    assert export_protossl(cfg, make_teacher(cfg).state_dict())["vit"]["img_size"] == GLOBAL
+
+
 def test_export_drops_enabled_training_heads():
     heads = {"dino": {"head_n_prototypes": 16, "head_hidden_dim": 32, "head_bottleneck_dim": 8},
              "ibot": {"head_n_prototypes": 12, "head_hidden_dim": 32, "head_bottleneck_dim": 8}}

@@ -47,4 +47,5 @@ def build_model_from_cfg(cfg, only_teacher=False):
 
 def vit_img_size(cfg):
     """the image side the ViT's position embedding grid is built for (student.pos_embed_img_size, or the global crops')"""
-    return cfg.student.pos_embed_img_size or cfg.crops.global_crops_size
+    # runs from before the key have no such entry in their config.yaml
+    return cfg.student.get("pos_embed_img_size") or cfg.crops.global_crops_size
