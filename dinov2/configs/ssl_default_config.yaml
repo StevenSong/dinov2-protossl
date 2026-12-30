@@ -210,6 +210,9 @@ student:
   num_register_tokens: 0
   interpolate_antialias: false
   interpolate_offset: 0.1
+  # side (pixels) of the image the ViT's position embedding grid is built for, which the pretrained weights must match
+  # (518 for dinov2_vitb14_pretrain.pth); smaller crops interpolate from it in every forward pass. 0: crops.global_crops_size
+  pos_embed_img_size: 0
   in_chans: 3
   channel_adaptive: false
 teacher:

@@ -74,9 +74,10 @@ def test_vit_rejects_partial_patches():
         vit.forward_features(torch.randn(1, 3, GLOBAL, GLOBAL + 1))
 
 
+@pytest.mark.parametrize("crop, pos_embed", [(GLOBAL, 0), (42, GLOBAL)])  # grid of the crops, or of student.pos_embed_img_size
 @torch.no_grad()
-def test_export_roundtrip(tmp_path):
-    cfg = make_cfg()
+def test_export_roundtrip(tmp_path, crop, pos_embed):
+    cfg = make_cfg(crops={"global_crops_size": crop}, student={"pos_embed_img_size": pos_embed})
     teacher = make_teacher(cfg)
     # as train.do_test and train.setup save them
     checkpoint, config_file, output = tmp_path / "teacher_checkpoint.pth", tmp_path / "config.yaml", tmp_path / "out.pth"
@@ -112,7 +113,8 @@ def test_export_roundtrip(tmp_path):
     assert torch.equal(bank.prototypes, teacher.dino_head.last_layer.prototypes)
 
     assert info["prototype_bank"] == {"n_prototypes": 8, "n_subprototypes": 4, "radius": 1}
-    assert info["preprocessing"] == {"image_size": GLOBAL, "mean": list(RAD_DINO_MEAN), "std": list(RAD_DINO_STD)}
+    assert exported["vit"]["img_size"] == GLOBAL and teacher.backbone.pos_embed.shape[1] == (GLOBAL // PATCH) ** 2 + 1
+    assert info["preprocessing"] == {"image_size": crop, "mean": list(RAD_DINO_MEAN), "std": list(RAD_DINO_STD)}
     assert info["meta"]["checkpoint"] == str(checkpoint)
     assert {k: info["meta"][k] for k in record} == record
     # what protossl_rad.tools.verify_runs reads of it

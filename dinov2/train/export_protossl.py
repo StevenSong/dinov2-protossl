@@ -14,7 +14,7 @@ from omegaconf import OmegaConf
 from dinov2.configs import dinov2_default_config
 from dinov2.data.cxr.augmentations import RAD_DINO_MEAN, RAD_DINO_STD
 from dinov2.data.transforms import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from dinov2.models import build_model_from_cfg
+from dinov2.models import build_model_from_cfg, vit_img_size
 from dinov2.utils.utils import _flat_block_key
 
 BANK_KEY = "dino_head.last_layer.prototypes"
@@ -57,7 +57,7 @@ def flat_backbone(cfg, backbone: dict[str, torch.Tensor]) -> tuple[dict[str, tor
     model.load_state_dict(backbone, strict=True)
     backbone = {_flat_block_key(k): v for k, v in backbone.items()}
     vit = {
-        "img_size": cfg.crops.global_crops_size,
+        "img_size": vit_img_size(cfg),
         "patch_size": student.patch_size,
         "embed_dim": embed_dim,
         "depth": model.n_blocks,
