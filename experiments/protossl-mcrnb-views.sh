@@ -12,15 +12,14 @@
 #                      the other)
 #
 # Each on any 2 whole nodes (all four hold the data and its cache). global-scale-0.8 starts when style-aug ends, also if
-# that failed; to let them run side by side, submit each by name. Each is stage learn-prototypes at seed 0
+# that failed. Each is stage learn-prototypes at seed 0
 # (slurm/train.sh), published as pretrain/protossl-mcrnb-frontal-20ep-m0.998-no-token-koleo-<run>, and skipped if its
 # latest run has the same options, inputs and code. After a run succeeds, the same job, on rank 0's node (only it has the
 # teacher checkpoints), exports those of every 2nd epoch (iterations epoch x 973 - 1, the last one the run's own final)
 # to trajectory-exports/<version> with sha256.txt, then runs verify_runs and check_collapse (2 minutes in all). If one of
 # these fails, the job fails, but the run is published. Run from a host with the Slurm client, at a pushed commit:
 #
-#   experiments/protossl-mcrnb-views.sh [<run>...]                      both runs (or these), in this order
-#   experiments/protossl-mcrnb-views.sh <run> --resume-from <version>   continue an unfinished run, on its job's nodes
+#   experiments/protossl-mcrnb-views.sh
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -105,38 +104,15 @@ train_and_export() {
   export_and_verify "$dir" "$epochs"
 }
 
-main() {
-  local selected=() resume=() where=() dep before= run name t log nodes=
-  while (($#)); do
-    if [[ $1 == --resume-from ]]; then
-      [[ $# == 2 && ${#selected[@]} == 1 ]] ||
-        { echo "--resume-from <version dir> follows exactly one run" >&2; exit 1; }
-      resume=("$1" "$2")
-      # only the nodes of that run's job have its checkpoints; slurm/job.sh logs them
-      log=$SHARED/logs/$(basename "$2" | sed 's/^v[0-9]*-//').out
-      nodes=$(sed -nE 's/^job [0-9]+ on ([^ ]+) at commit .*/\1/p' "$log" | head -n 1)
-      [[ -n $nodes ]] || { echo "no node list in $log" >&2; exit 1; }
-      where=(--nodelist="$nodes")
-      break
-    fi
-    [[ -v change[$1] ]] || { echo "no run $1 (${order[*]})" >&2; exit 1; }
-    selected+=("$1")
-    shift
-  done
-  ((${#selected[@]})) || selected=("${order[@]}")
-
-  for run in "${order[@]}"; do
-    [[ " ${selected[*]} " == *" $run "* ]] || continue
-    set_overrides $run
-    name=pretrain/protossl-mcrnb-frontal-20ep-m0.998-no-token-koleo-$run
-    dep=()
-    [[ -z $before ]] || dep=(-d "afterany:$before")
-    t=$(s -N2 "${where[@]}" --ntasks-per-node=4 --gres=gpu:4 --cpus-per-task=68 "${dep[@]}" -- \
-      bash -c "$(declare -f check_collapse export_and_verify train_and_export); train_and_export \"\$@\"" \
-      train-and-export $SHARED/runs/seed$SEED/$name 20 $name $SEED "${resume[@]}" "${overrides[@]}")
-    echo "$run: $t${before:+ after $before}${nodes:+ on $nodes}"
-    before=$t
-  done
-}
-# sourced (by a smoke test, for the options): nothing is submitted
-[[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"
+before=
+for run in "${order[@]}"; do
+  set_overrides $run
+  name=pretrain/protossl-mcrnb-frontal-20ep-m0.998-no-token-koleo-$run
+  dep=()
+  [[ -z $before ]] || dep=(-d "afterany:$before")
+  t=$(s -N2 --ntasks-per-node=4 --gres=gpu:4 --cpus-per-task=68 "${dep[@]}" -- \
+    bash -c "$(declare -f check_collapse export_and_verify train_and_export); train_and_export \"\$@\"" \
+    train-and-export $SHARED/runs/seed$SEED/$name 20 $name $SEED "${overrides[@]}")
+  echo "$run: $t${before:+ after $before}"
+  before=$t
+done
