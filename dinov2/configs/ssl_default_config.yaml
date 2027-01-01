@@ -190,6 +190,11 @@ train:
   head_usage: false
   cell_augmentation: false
   cxr_augmentation: false
+  # cxr_augmentation only, drawn for every crop with p=0.8, 0 = off (dinov2/data/cxr/augmentations.py): a random monotone
+  # tone curve (sd of its log slope) and random gains on the spatial frequencies (sd of the log2 amplitude gain per
+  # octave), the two properties scanners differ in most
+  cxr_tone_curve_sd: 0.0
+  cxr_spectrum_sd: 0.0
 student:
   arch: vit_large
   patch_size: 16

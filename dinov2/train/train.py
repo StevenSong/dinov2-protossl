@@ -286,6 +286,8 @@ def do_train(cfg, model, resume=False):
             cfg.crops.local_crops_number,
             global_crops_size=cfg.crops.global_crops_size,
             local_crops_size=cfg.crops.local_crops_size,
+            tone_curve_sd=cfg.train.cxr_tone_curve_sd,
+            spectrum_sd=cfg.train.cxr_spectrum_sd,
         )
     else:
         data_transform = DataAugmentationDINO(
