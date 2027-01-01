@@ -52,7 +52,8 @@
         "Anthropic.claude-code"
       ],
       "settings": {
-        "workbench.colorTheme": "Dark+"
+        "workbench.colorTheme": "Dark+",
+        "claudeCode.environmentVariables": [{ "name": "ANTHROPIC_MODEL", "value": "opus" }]
       }
     }
   }
